@@ -270,13 +270,45 @@ def _as_fraction(value: int | Decimal | Fraction) -> Fraction:
     raise TypeError("ALU operands must be int, Decimal, or Fraction values.")
 
 
+def _terminating_fraction_decimal(value: Fraction) -> str | None:
+    denominator = value.denominator
+    twos = 0
+    fives = 0
+    while denominator % 2 == 0:
+        denominator //= 2
+        twos += 1
+    while denominator % 5 == 0:
+        denominator //= 5
+        fives += 1
+    if denominator != 1:
+        return None
+
+    scale = max(twos, fives)
+    scaled_numerator = (
+        value.numerator
+        * (2 ** (scale - twos))
+        * (5 ** (scale - fives))
+    )
+    if scale == 0:
+        return str(scaled_numerator)
+
+    sign = "-" if scaled_numerator < 0 else ""
+    digits = str(abs(scaled_numerator)).rjust(scale + 1, "0")
+    integer_part = digits[:-scale]
+    fractional_part = digits[-scale:].rstrip("0")
+    if not fractional_part:
+        return sign + integer_part
+    return sign + integer_part + "." + fractional_part
+
+
 def format_exact_value(value: ExactValue) -> str:
-    """Format a result without silently rounding exact rational values."""
+    """Format exact terminating rationals as decimals; never round repeating ones."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, Fraction):
-        if value.denominator == 1:
-            return str(value.numerator)
+        decimal = _terminating_fraction_decimal(value)
+        if decimal is not None:
+            return decimal
         return f"{value.numerator}/{value.denominator}"
     if isinstance(value, Decimal):
         if not value.is_finite():
