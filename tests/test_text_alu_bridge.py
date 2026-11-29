@@ -210,3 +210,8 @@ def test_register_file_requires_numeric_registers_for_alu_operands():
     registers.execute(ExactALU(), "EQ", "R0", "R1", dst="R2")
     with pytest.raises(ALUError, match="Boolean comparison results"):
         registers.execute(ExactALU(), "ADD", "R2", "R0")
+
+
+def test_parser_rejects_ambiguous_decimal_comma_instead_of_splitting_operands():
+    with pytest.raises(NumberParseError, match="Comma-decimal notation is ambiguous"):
+        TextALUNumberBridge().extract("The amount is 1,23 rupees.")
