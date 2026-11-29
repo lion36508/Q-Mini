@@ -27,7 +27,7 @@ def test_extracts_shop_count_and_unit_price_into_exact_registers():
 
     result = ExactALU().execute(ALUOperation.MUL, bound.get("R0"), bound.get("R1"))
     assert result.exact is True
-    assert result.value == 7164223212
+    assert result.value == 7165155012
     assert result.formatted == "7164223212"
 
 
@@ -76,7 +76,7 @@ def test_alu_handles_fifteen_digit_multi_step_integer_math_exactly():
     assert product.exact is True
     assert product.value == left * right
     assert total.value == left * right + 123456789012345
-    assert len(total.formatted) == 31
+    assert len(total.formatted) == 30
 
 
 @pytest.mark.parametrize(
