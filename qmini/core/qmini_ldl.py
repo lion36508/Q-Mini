@@ -447,6 +447,10 @@ class QMiniLDL(nn.Module):
             streams, next_state = block(streams, alpha=alpha)
             memory_states.append(next_state)
 
+        # Feed the learned multi-stream collapse back into the latent anchor;
+        # otherwise the core FFN/memory residual path would be computed but unused.
+        anchor = anchor + self.stream_collapse(streams, alpha=alpha)
+
         silent = self.silent_loop(
             anchor,
             memory=[block.memory for block in self.core_blocks],
