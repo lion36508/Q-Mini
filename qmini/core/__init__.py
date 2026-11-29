@@ -1,7 +1,7 @@
 """Q-Mini-LDL cognitive integration modules.
 
 This package is an opt-in architecture extension. It does not replace the
-stable Q2-v2 QMiniMoE baseline in :mod:\`qmini.model\`.
+stable Q2-v2 QMiniMoE baseline in `qmini.model`.
 """
 from .hyper_connect import (
     ManifoldHyperConnections,
