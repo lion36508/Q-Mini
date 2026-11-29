@@ -665,13 +665,18 @@ class CausalSinkhornRouter(nn.Module):
         self.register_buffer("expert_bias", torch.zeros(n_experts))
         self.register_buffer("ema_load", torch.full((n_experts,), 1.0 / n_experts))
 
-    def forward(self, x):
+    def forward(self, x, initial_load=None, return_state=False):
         if x.ndim != 3:
             raise ValueError("CausalSinkhornRouter expects [batch, time, d_model].")
         batch, steps, _ = x.shape
         logits = self.proj(x).float()
         p0 = torch.softmax(logits / self.tau, dim=-1)
-        running = self.ema_load.detach().float().clone()
+        running = (
+            self.ema_load.detach().float().clone()
+            if initial_load is None else initial_load.detach().float().clone()
+        )
+        if running.shape != (self.n_experts,):
+            raise ValueError("initial_load must have shape [n_experts].")
         balanced_steps = []
 
         for t in range(steps):
@@ -707,6 +712,8 @@ class CausalSinkhornRouter(nn.Module):
         # forward may invoke the router several times over the same sequence;
         # committing here would let later thought-loops observe future-token
         # aggregates from earlier loops.
+        if return_state:
+            return indices, weights.to(x.dtype), running.detach()
         return indices, weights.to(x.dtype)
 
     @torch.no_grad()
@@ -1174,10 +1181,20 @@ class QMiniLDLv5(nn.Module):
         s = torch.zeros_like(anchor) if not self.training else 0.05 * torch.tanh(anchor)
         count = max(1, min(self.max_loops, int(n_loops or 2)))
         loop_states, lams, route_assignments = [], [], []
-        for _ in range(count):
+        previous_router_loads = states.get("router_loads") if states is not None else None
+        next_router_loads = []
+        for loop_index in range(count):
             workspace_state, workspace_weights = self.workspace([s, anchor, mem + copy_out])
             ffn_input = s + workspace_state
-            route_idx, route_weight = self.router(ffn_input)
+            initial_router_load = (
+                previous_router_loads[loop_index]
+                if previous_router_loads is not None and loop_index < len(previous_router_loads)
+                else None
+            )
+            route_idx, route_weight, router_load_state = self.router(
+                ffn_input, initial_load=initial_router_load, return_state=True
+            )
+            next_router_loads.append(router_load_state)
             route_assignments.append(route_idx.detach())
             routed = torch.zeros_like(ffn_input)
             for expert_id, expert in enumerate(self.experts):
@@ -1209,7 +1226,11 @@ class QMiniLDLv5(nn.Module):
         final = self.final_norm(final + anchor)
         logits = F.linear(final, self.embedding.weight)
         out = {"logits": logits, "h_final": final, "ponder_probs": probs}
-        out_states = {"memory": mem_state, "induction": copy_state}
+        out_states = {
+            "memory": mem_state,
+            "induction": copy_state,
+            "router_loads": next_router_loads,
+        }
         alu_result = None
         previous_alu_registers = states.get("alu_registers") if states is not None else None
         previous_alu_valid = states.get("alu_valid") if states is not None else None
