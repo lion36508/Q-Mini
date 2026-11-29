@@ -725,6 +725,7 @@ def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp
     import numpy as np
     from qmini_ldl_v5_complete import (
         AutoHealCircuitBreaker,
+        FisherSleepConsolidator,
         load_ldl_checkpoint,
         save_ldl_checkpoint,
     )
@@ -741,6 +742,10 @@ def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp
     optimizer.zero_grad(set_to_none=True)
     healer = AutoHealCircuitBreaker(model, optimizer, warmup=1, max_skips=2)
     healer.check_and_heal(model, optimizer, 0.5, 1.0)
+    consolidator = FisherSleepConsolidator(model)
+    for parameter in model.parameters():
+        consolidator.fisher[id(parameter)].fill_(0.25)
+        consolidator.residual[id(parameter)].fill_(0.125)
 
     expected_model = {k: v.clone() for k, v in model.state_dict().items()}
     expected_optimizer = optimizer.state_dict()
@@ -750,6 +755,7 @@ def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp
     saved = save_ldl_checkpoint(
         path, model, optimizer, scheduler, healer,
         step=1234, metadata={"run": "cpu-smoke", "epoch": 7},
+        consolidator=consolidator,
     )
     assert saved["bytes"] > 0 and saved["step"] == 1234
 
@@ -770,8 +776,10 @@ def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp
         clone_optimizer, step_size=1, gamma=0.1
     )
     clone_healer = AutoHealCircuitBreaker(clone, clone_optimizer)
+    clone_consolidator = FisherSleepConsolidator(clone)
     restored = load_ldl_checkpoint(
-        path, clone, clone_optimizer, clone_scheduler, clone_healer
+        path, clone, clone_optimizer, clone_scheduler, clone_healer,
+        consolidator=clone_consolidator,
     )
     assert restored["step"] == 1234
     assert restored["metadata"] == {"run": "cpu-smoke", "epoch": 7}
@@ -779,6 +787,11 @@ def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp
     assert clone_optimizer.param_groups[0]["lr"] == expected_lr
     assert clone_scheduler.state_dict() == expected_scheduler
     assert clone_healer.steps == healer.steps
+    for parameter in clone.parameters():
+        assert torch.equal(
+            clone_consolidator.fisher[id(parameter)],
+            consolidator.fisher[id(next(p for p in model.parameters() if p.shape == parameter.shape))],
+        )
     for key, value in expected_model.items():
         assert torch.equal(clone.state_dict()[key], value)
     assert all(len(clone_optimizer.state[p]) > 0 for p in clone.parameters())
