@@ -1007,6 +1007,11 @@ class TrainableScratchpadALU(nn.Module):
         else:
             if len(forced_cmd) != 4:
                 raise ValueError("forced_cmd must be (op, src1, src2, dst).")
+            if any(
+                isinstance(value, bool) or not isinstance(value, Integral)
+                for value in forced_cmd
+            ):
+                raise ValueError("Forced ALU command entries must be integers.")
             op_id, src1_id, src2_id, dst_id = (int(value) for value in forced_cmd)
             if not 0 <= op_id < len(self.OPS):
                 raise ValueError("Forced ALU operation id is out of range.")
@@ -1022,8 +1027,16 @@ class TrainableScratchpadALU(nn.Module):
         ok_out = torch.zeros(hidden.shape[0], device=hidden.device, dtype=torch.bool)
         for row in range(hidden.shape[0]):
             i, j = int(s1[row]), int(s2[row])
-            if bool(valid[row, i] and valid[row, j]):
-                value, ok = self.execute_exact(int(op[row]), float(registers[row, i]), float(registers[row, j]))
+            operation = int(op[row])
+            source1_valid = bool(valid[row, i])
+            source2_valid = bool(valid[row, j])
+            # SQRT is unary and does not require a second initialized register.
+            operands_valid = source1_valid and (source2_valid or operation == 6)
+            if operands_valid:
+                second_value = float(registers[row, j]) if source2_valid else 0.0
+                value, ok = self.execute_exact(
+                    operation, float(registers[row, i]), second_value
+                )
             else:
                 value, ok = 0.0, False
             exact[row], ok_out[row] = value, ok
@@ -1038,27 +1051,54 @@ class TrainableScratchpadALU(nn.Module):
     def rule_trace_loss(self, hidden, valid, targets):
         if not isinstance(targets, (tuple, list)) or len(targets) != 4:
             raise ValueError("ALU rule trace requires four targets: op, src1, src2 and dst.")
-        if not bool(valid.bool().any()):
-            raise ValueError("ALU rule-trace supervision requires initialized registers.")
         logits = self.policy_logits(hidden, valid)
-        losses = []
         expected_shape = logits[0].shape[:-1]
+        normalized = []
         for name, score, target in zip(("op", "src1", "src2", "dst"), logits, targets):
             target = torch.as_tensor(target, device=score.device, dtype=torch.long)
             if target.shape != expected_shape:
                 raise ValueError(f"ALU {name} targets must have shape {expected_shape}.")
-            losses.append(F.cross_entropy(score.reshape(-1, score.shape[-1]), target.reshape(-1)))
-        return sum(losses)
+            if target.numel() and (bool((target < 0).any()) or bool((target >= score.shape[-1]).any())):
+                raise ValueError(f"ALU {name} targets contain out-of-range ids.")
+            normalized.append(target)
+        op_target, src1_target, src2_target, dst_target = normalized
+
+        available = valid.bool()
+        while available.ndim < len(expected_shape) + 1:
+            available = available.unsqueeze(1)
+        available = available.expand(*expected_shape, self.n_slots)
+        src1_ok = available.gather(-1, src1_target.unsqueeze(-1)).squeeze(-1)
+        unary = op_target.eq(6)  # SQRT
+        src2_ok = available.gather(-1, src2_target.unsqueeze(-1)).squeeze(-1)
+        if bool((~src1_ok).any()) or bool((~(src2_ok | unary)).any()):
+            raise ValueError("ALU rule trace references an uninitialized source register.")
+
+        losses = [
+            F.cross_entropy(
+                score.reshape(-1, score.shape[-1]), target.reshape(-1)
+            )
+            for score, target in ((logits[0], op_target), (logits[1], src1_target),
+                                  (logits[3], dst_target))
+        ]
+        src2_each = F.cross_entropy(
+            logits[2].reshape(-1, logits[2].shape[-1]),
+            src2_target.reshape(-1), reduction="none",
+        ).reshape(expected_shape)
+        binary_mask = (~unary).to(src2_each.dtype)
+        src2_loss = (src2_each * binary_mask).sum() / binary_mask.sum().clamp_min(1.0)
+        return sum(losses) + src2_loss
 
     @staticmethod
     def grpo_loss(log_prob, old_log_prob, rewards, clip=0.2):
-        if clip <= 0:
-            raise ValueError("GRPO clip must be positive.")
+        if not math.isfinite(float(clip)) or clip <= 0:
+            raise ValueError("GRPO clip must be finite and positive.")
         current = log_prob.float().reshape(-1)
         old = old_log_prob.detach().float().reshape(-1)
         r = rewards.float().reshape(-1)
         if current.shape != old.shape or current.shape != r.shape:
             raise ValueError("Current log-probs, old log-probs and rewards must have equal shapes.")
+        if not torch.isfinite(current).all() or not torch.isfinite(old).all() or not torch.isfinite(r).all():
+            raise ValueError("GRPO log-probs and rewards must all be finite.")
         adv = (r - r.mean()) / (r.std(unbiased=False) + 1e-6)
         ratio = torch.exp((current - old).clamp(-10, 10))
         clipped = ratio.clamp(1.0 - clip, 1.0 + clip)
