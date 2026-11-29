@@ -1689,7 +1689,11 @@ class QMiniLDLv5(nn.Module):
             out["logits"] = logits
             out_states["alu_registers"] = alu_result["registers"]
             out_states["alu_valid"] = alu_result["valid"]
-        elif previous_alu_registers is not None or eos_mask is not None:
+        elif (
+            previous_alu_registers is not None
+            or alu_registers is not None
+            or eos_mask is not None
+        ):
             out_states["alu_registers"] = registers
             out_states["alu_valid"] = register_valid
         out["states"] = out_states
