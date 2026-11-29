@@ -724,6 +724,7 @@ class QMiniLDLv5(nn.Module):
                     for i in range(count))
         final = self.final_norm(final + anchor)
         logits = F.linear(final, self.embedding.weight)
+        out = {"logits": logits, "h_final": final, "ponder_probs": probs}
         out_states = {"memory": mem_state}
         alu_result = None
         previous_alu_registers = states.get("alu_registers") if states is not None else None
@@ -861,8 +862,9 @@ def run_preflight_audit(model: QMiniLDLv5, seed: int = 1729):
         y[:, -3:] = -100
         model.train()
         model.zero_grad(set_to_none=True)
-        train_out = model(prefix, targets=y)
-        train_out["loss"].backward()
+        with torch.enable_grad():
+            train_out = model(prefix, targets=y)
+            train_out["loss"].backward()
         bad_gradients = sum(
             int(p.grad is not None and not torch.isfinite(p.grad).all())
             for p in model.parameters()
