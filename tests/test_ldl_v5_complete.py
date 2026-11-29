@@ -563,3 +563,46 @@ def test_lossless_speculative_decoder_accepts_nested_stream_states():
     )
     assert len(second_tokens) == 2
     assert "memory" in state_2 and "induction" in state_2 and "router_loads" in state_2
+
+
+
+def test_train_one_batch_accepts_alu_grpo_objective_kwargs():
+    from qmini_ldl_v5_complete import (
+        FastTwoPassPCGradShield,
+        QMiniLDLv5,
+        train_one_batch,
+    )
+
+    torch.manual_seed(97)
+    model = QMiniLDLv5(
+        vocab_size=40, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=8, max_loops=1, chunk_size=3,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ids = torch.randint(0, 40, (2, 5))
+    labels = torch.randint(0, 40, (2, 5))
+    registers = torch.zeros(2, 32, dtype=torch.float64)
+    valid = torch.zeros(2, 32, dtype=torch.bool)
+    registers[:, 0], registers[:, 1] = 3.0, 4.0
+    valid[:, 0] = valid[:, 1] = True
+    before = model.alu_fuse.weight.detach().clone()
+    result = train_one_batch(
+        model, optimizer, ids, labels,
+        shield=FastTwoPassGradShieldForTest(),
+        forward_kwargs={
+            "run_alu": True,
+            "alu_registers": registers,
+            "alu_valid": valid,
+            "alu_command": (2, 0, 1, 2),
+            "alu_rewards": torch.tensor([1.0, 0.0]),
+            "alu_old_log_prob": torch.zeros(2),
+        },
+    )
+    assert result["updated"] is True
+    assert torch.isfinite(torch.tensor(result["loss"]))
+    assert not torch.equal(before, model.alu_fuse.weight.detach())
+
+
+def FastTwoPassGradShieldForTest():
+    from qmini_ldl_v5_complete import FastTwoPassPCGradShield
+    return FastTwoPassPCGradShield(max_aux_ratio=0.35)
