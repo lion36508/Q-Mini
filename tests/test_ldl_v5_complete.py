@@ -1296,3 +1296,45 @@ def test_eos_resets_persistent_alu_registers_even_without_alu_execution():
         )
     assert not reset["states"]["alu_valid"].any()
     assert torch.count_nonzero(reset["states"]["alu_registers"]) == 0
+
+
+
+def test_rejected_stream_training_step_does_not_advance_recurrent_state():
+    from qmini_ldl_v5_complete import AutoHealCircuitBreaker, QMiniLDLv5, train_stream
+
+    torch.manual_seed(163)
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=2, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ids = torch.randint(0, 20, (1, 4))
+    labels = torch.randint(0, 20, (1, 4))
+    with torch.no_grad():
+        initial = model(ids, n_loops=2)["states"]
+    healer = AutoHealCircuitBreaker(
+        model, optimizer, z_thresh=-1e9, warmup=0, max_skips=1
+    )
+    result = train_stream(
+        model, optimizer, [{"input_ids": ids, "targets": labels}],
+        carry_states=True, initial_states=initial, healer=healer,
+    )
+    assert result["successful_updates"] == 0
+    assert result["final_states"] is not None
+
+    def assert_same_tree(left, right):
+        assert type(left) is type(right)
+        if torch.is_tensor(left):
+            assert torch.equal(left, right)
+        elif isinstance(left, dict):
+            assert left.keys() == right.keys()
+            for key in left:
+                assert_same_tree(left[key], right[key])
+        elif isinstance(left, (tuple, list)):
+            assert len(left) == len(right)
+            for a, b in zip(left, right):
+                assert_same_tree(a, b)
+        else:
+            assert left == right
+
+    assert_same_tree(result["final_states"], initial)
