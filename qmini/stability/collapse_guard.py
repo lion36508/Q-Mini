@@ -62,6 +62,9 @@ class DormantNeuronReviver(nn.Module):
         self.revive_scale = float(revive_scale)
         self.register_buffer("a_ema", torch.zeros(d_hidden, dtype=torch.float32))
         self.register_buffer("has_observations", torch.tensor(False, dtype=torch.bool))
+        self.register_buffer(
+            "last_revived_indices", torch.empty(0, dtype=torch.long), persistent=False
+        )
 
     @torch.no_grad()
     def update_stats(self, activations: torch.Tensor) -> torch.Tensor:
@@ -90,12 +93,17 @@ class DormantNeuronReviver(nn.Module):
         if w_in.shape[0] != self.d_hidden or w_out.shape[1] != self.d_hidden:
             raise ValueError("Weight matrix hidden dimensions do not match d_hidden.")
         if not bool(self.has_observations):
+            self.last_revived_indices = torch.empty(
+                0, device=self.a_ema.device, dtype=torch.long
+            )
             return 0
         dead_indices = torch.nonzero(
             self.a_ema < self.dead_thresh, as_tuple=False
         ).flatten()
         if dead_indices.numel() == 0:
+            self.last_revived_indices = dead_indices.detach().clone()
             return 0
+        self.last_revived_indices = dead_indices.detach().clone()
 
         weight_std = w_in.detach().float().std(unbiased=False)
         scale = self.revive_scale * torch.clamp(weight_std, min=1e-8)
