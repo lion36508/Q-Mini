@@ -534,7 +534,7 @@ def chunkwise_symplectic_zame(
 
 class ZAME6Memory(nn.Module):
     """Event-frozen multi-bank delta memory with token-causal episodic writes."""
-    def __init__(self, d_model: int, n_banks=4, top_banks=2, n_slots=16, chunk_size=16):
+    def __init__(self, d_model: int, n_banks=4, top_banks=2, n_slots=64, chunk_size=16):
         super().__init__()
         if d_model % 2:
             raise ValueError("d_model must be even for pairwise Givens rotations.")
@@ -795,6 +795,7 @@ class TrainableScratchpadALU(nn.Module):
         self.src1 = nn.Linear(d_model, n_slots)
         self.src2 = nn.Linear(d_model, n_slots)
         self.dst = nn.Linear(d_model, n_slots)
+        self.num_encoder = FourierNumericalEncoder(d_model)
 
     def policy_logits(self, h, valid):
         op = self.op(h).float()
@@ -865,8 +866,9 @@ class TrainableScratchpadALU(nn.Module):
             if ok:
                 new_reg[row, int(dst[row])] = value
                 new_valid[row, int(dst[row])] = True
+        phi_num = self.num_encoder(exact, ok_out)
         return {"registers": new_reg, "valid": new_valid, "value": exact,
-                "valid_result": ok_out, "log_prob": logp,
+                "valid_result": ok_out, "log_prob": logp, "phi_num": phi_num,
                 "actions": (op, s1, s2, dst)}
 
     def rule_trace_loss(self, hidden, valid, targets):
@@ -909,10 +911,144 @@ def ponder_exit_distribution(lambdas, prior_lambda=0.25):
     return probs, kl
 
 
+
+class InductionCopyCircuit(nn.Module):
+    """Fixed-slot causal key/value copy memory with read-before-write semantics."""
+    def __init__(self, d_model: int, n_slots: int = 64, threshold: float = 0.92,
+                 temperature: float = 0.05):
+        super().__init__()
+        if n_slots < 1 or temperature <= 0:
+            raise ValueError("n_slots and temperature must be positive.")
+        self.d_model, self.n_slots = d_model, n_slots
+        self.threshold, self.temperature = float(threshold), float(temperature)
+        self.key_proj = GroupLiquidLinear(d_model, d_model, bias=False)
+        self.value_proj = GroupLiquidLinear(d_model, d_model, bias=False)
+        self.out_proj = GroupLiquidLinear(d_model, d_model, bias=False)
+
+    def init_state(self, batch, device):
+        return {
+            "keys": torch.zeros(batch, self.n_slots, self.d_model, device=device, dtype=torch.float32),
+            "values": torch.zeros(batch, self.n_slots, self.d_model, device=device, dtype=torch.float32),
+            "valid": torch.zeros(batch, self.n_slots, device=device, dtype=torch.bool),
+            "cursor": torch.zeros(batch, device=device, dtype=torch.long),
+        }
+
+    def forward(self, x, eos_mask=None, state=None):
+        if x.ndim != 3 or x.shape[-1] != self.d_model:
+            raise ValueError("InductionCopyCircuit input must be [batch, time, d_model].")
+        batch, steps, _ = x.shape
+        st = self.init_state(batch, x.device) if state is None else {
+            key: value.clone() for key, value in state.items()
+        }
+        keys_now = safe_l2_normalize(self.key_proj(x)).float()
+        values_now = self.value_proj(x).float()
+        outputs = []
+        for t in range(steps):
+            if eos_mask is not None:
+                reset = eos_mask[:, t].bool()
+                st["keys"] = torch.where(reset[:, None, None], 0.0, st["keys"])
+                st["values"] = torch.where(reset[:, None, None], 0.0, st["values"])
+                st["valid"] = st["valid"] & (~reset[:, None])
+                st["cursor"] = torch.where(reset, 0, st["cursor"])
+
+            query = keys_now[:, t]
+            scores = torch.einsum("bsd,bd->bs", st["keys"], query)
+            valid = st["valid"]
+            has_memory = valid.any(dim=-1, keepdim=True)
+            masked_scores = scores.masked_fill(~valid, -1e4)
+            weights = torch.softmax(masked_scores / self.temperature, dim=-1) * valid.float()
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            best_score = scores.masked_fill(~valid, -1.0).amax(dim=-1, keepdim=True)
+            confidence = torch.sigmoid((best_score - self.threshold) / self.temperature)
+            confidence = confidence * has_memory.float()
+            retrieved = torch.einsum("bs,bsd->bd", weights, st["values"])
+            outputs.append(self.out_proj(retrieved.to(x.dtype)) * confidence.to(x.dtype))
+
+            # Current key/value becomes readable only by subsequent time steps.
+            with torch.no_grad():
+                write = F.one_hot(st["cursor"], self.n_slots).to(st["keys"].dtype)
+                write3 = write.unsqueeze(-1)
+                st["keys"] = st["keys"] * (1.0 - write3) + keys_now[:, t].detach().unsqueeze(1) * write3
+                st["values"] = st["values"] * (1.0 - write3) + values_now[:, t].detach().unsqueeze(1) * write3
+                st["valid"] = st["valid"] | write.bool()
+                st["cursor"] = (st["cursor"] + 1) % self.n_slots
+
+        out = torch.stack(outputs, dim=1) if outputs else x.new_zeros((batch, 0, self.d_model))
+        return out, st
+
+
+class GlobalWorkspaceBridge(nn.Module):
+    """Sparsemax competitive fusion of thought, anchor and associative recall."""
+    def __init__(self, d_model: int, max_modules: int = 3):
+        super().__init__()
+        self.max_modules = max_modules
+        self.norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(max_modules)])
+        self.projections = nn.ModuleList([
+            GroupLiquidLinear(d_model, d_model, bias=False) for _ in range(max_modules)
+        ])
+        self.salience = nn.Linear(d_model, 1, bias=False)
+        self.output_norm = nn.LayerNorm(d_model)
+
+    def forward(self, modules):
+        active = [(index, value) for index, value in enumerate(modules) if value is not None]
+        if not active:
+            raise ValueError("Global workspace requires at least one active module.")
+        if any(index >= self.max_modules for index, _ in active):
+            raise ValueError("More modules supplied than workspace capacity.")
+        normalized = [self.norms[index](value) for index, value in active]
+        scores = torch.cat([self.salience(value) for value in normalized], dim=-1) / 0.7
+        weights = exact_sparsemax(scores, dim=-1)
+        fused = torch.zeros_like(normalized[0])
+        for slot, ((module_index, _), value) in enumerate(zip(active, normalized)):
+            fused = fused + weights[..., slot:slot + 1] * self.projections[module_index](value)
+        return self.output_norm(fused), weights
+
+
+class FourierNumericalEncoder(nn.Module):
+    """Signed magnitude, decimal mantissa and multi-frequency numerical features."""
+    def __init__(self, d_model: int, n_freq: int = 8):
+        super().__init__()
+        self.register_buffer(
+            "frequencies",
+            torch.tensor([math.pi * (2.0 ** index) for index in range(n_freq)],
+                         dtype=torch.float32),
+        )
+        feature_dim = 5 + 4 * n_freq
+        self.norm = nn.LayerNorm(feature_dim)
+        self.projection = nn.Linear(feature_dim, d_model, bias=False)
+
+    def forward(self, value_f64: torch.Tensor, valid: torch.Tensor):
+        value = torch.where(torch.isfinite(value_f64), value_f64, 0.0).clamp(-1e15, 1e15)
+        sign = torch.sign(value).float()
+        absolute = value.abs()
+        magnitude = (torch.log1p(absolute) / 20.0).float()
+        nonzero = absolute > 1e-12
+        exponent = torch.where(
+            nonzero, torch.floor(torch.log10(absolute.clamp_min(1e-12))),
+            torch.zeros_like(absolute),
+        )
+        mantissa = torch.where(
+            nonzero, absolute / torch.pow(10.0, exponent), torch.zeros_like(absolute)
+        ).float()
+        fraction = (absolute - torch.floor(absolute)).float()
+        mantissa_phase = (mantissa.unsqueeze(-1) / 10.0) * self.frequencies
+        fraction_phase = fraction.unsqueeze(-1) * self.frequencies
+        features = torch.cat((
+            sign.unsqueeze(-1),
+            magnitude.unsqueeze(-1),
+            (exponent.float() / 15.0).unsqueeze(-1),
+            (mantissa / 10.0).unsqueeze(-1),
+            valid.float().unsqueeze(-1),
+            torch.sin(mantissa_phase), torch.cos(mantissa_phase),
+            torch.sin(fraction_phase), torch.cos(fraction_phase),
+        ), dim=-1)
+        return self.projection(self.norm(features))
+
+
 class QMiniLDLv5(nn.Module):
     """Small research reference integrating causal memory, recurrent loops and MTP."""
     def __init__(self, vocab_size=256, d_model=128, d_hidden=256, n_banks=4,
-                 top_banks=2, n_slots=16, max_loops=4, chunk_size=16):
+                 top_banks=2, n_slots=64, max_loops=4, chunk_size=16):
         super().__init__()
         if d_model % 2:
             raise ValueError("d_model must be even.")
@@ -920,6 +1056,8 @@ class QMiniLDLv5(nn.Module):
         self.embedding = nn.Embedding(vocab_size, d_model)
         self.embedding.weight._is_embedding = True
         self.memory = ZAME6Memory(d_model, n_banks, top_banks, n_slots, chunk_size)
+        self.induction = InductionCopyCircuit(d_model, n_slots=n_slots)
+        self.workspace = GlobalWorkspaceBridge(d_model, max_modules=3)
         self.mhc = ManifoldHyperConnection(d_model, streams=4, iterations=8)
         self.sheaf = CellularSheafConsistency(d_model, d_edge=min(32, d_model), n_steps=2)
         self.ffn = PyramidalDendriticSparseFFN(d_model, d_hidden)
@@ -934,6 +1072,19 @@ class QMiniLDLv5(nn.Module):
         self.final_norm = nn.LayerNorm(d_model)
         self.mtp_proj = GroupLiquidLinear(2 * d_model, d_model)
         self.alu = TrainableScratchpadALU(d_model)
+
+    @classmethod
+    def nano_2m(cls):
+        """Attention-free ~2M-parameter shape preset with 64-slot associative memory."""
+        return cls(
+            vocab_size=4096, d_model=160, d_hidden=448,
+            n_banks=4, top_banks=2, n_slots=64,
+            max_loops=8, chunk_size=16,
+        )
+
+    @property
+    def parameter_count(self):
+        return sum(parameter.numel() for parameter in self.parameters())
 
     def mtp_logits(self, hidden, next_ids):
         nxt = self.embedding(next_ids.clamp(min=0, max=self.vocab_size - 1))
@@ -952,9 +1103,15 @@ class QMiniLDLv5(nn.Module):
             if input_embedding_perturbation.shape != h.shape:
                 raise ValueError("Embedding perturbation must match embedding shape.")
             h = h + input_embedding_perturbation.to(device=h.device, dtype=h.dtype)
-        mem, mem_state = self.memory(h, eos_mask=eos_mask,
-                                     state=None if states is None else states.get("memory"))
-        streams = (h + mem).unsqueeze(2).expand(-1, -1, 4, -1).contiguous()
+        mem, mem_state = self.memory(
+            h, eos_mask=eos_mask,
+            state=None if states is None else states.get("memory"),
+        )
+        copy_out, copy_state = self.induction(
+            h, eos_mask=eos_mask,
+            state=None if states is None else states.get("induction"),
+        )
+        streams = (h + mem + copy_out).unsqueeze(2).expand(-1, -1, 4, -1).contiguous()
         streams = self.mhc(streams)
         streams, sheaf_energy = self.sheaf(streams)
         anchor = streams.mean(dim=2)
@@ -962,7 +1119,8 @@ class QMiniLDLv5(nn.Module):
         count = max(1, min(self.max_loops, int(n_loops or 2)))
         loop_states, lams, route_assignments = [], [], []
         for _ in range(count):
-            ffn_input = s + anchor
+            workspace_state, workspace_weights = self.workspace([s, anchor, mem + copy_out])
+            ffn_input = s + workspace_state
             route_idx, route_weight = self.router(ffn_input)
             route_assignments.append(route_idx.detach())
             routed = torch.zeros_like(ffn_input)
@@ -995,7 +1153,7 @@ class QMiniLDLv5(nn.Module):
         final = self.final_norm(final + anchor)
         logits = F.linear(final, self.embedding.weight)
         out = {"logits": logits, "h_final": final, "ponder_probs": probs}
-        out_states = {"memory": mem_state}
+        out_states = {"memory": mem_state, "induction": copy_state}
         alu_result = None
         previous_alu_registers = states.get("alu_registers") if states is not None else None
         previous_alu_valid = states.get("alu_valid") if states is not None else None
@@ -1017,6 +1175,7 @@ class QMiniLDLv5(nn.Module):
                 sample=alu_sample, forced_cmd=alu_command,
             )
             out["alu"] = alu_result
+            out["alu_embedding"] = alu_result["phi_num"]
             out_states["alu_registers"] = alu_result["registers"]
             out_states["alu_valid"] = alu_result["valid"]
         elif previous_alu_registers is not None:
