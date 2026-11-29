@@ -37,7 +37,7 @@ def test_mhc_birkhoff_doubly_stochastic_and_stability() -> None:
         atol=1e-4, rtol=1e-4,
     )
     singular = torch.linalg.matrix_norm(matrix, ord=2)
-    assert float(singular.max()) <= 1.001
+    assert float(singular.max().detach()) <= 1.001
 
     initial_norm = torch.linalg.vector_norm(streams.float())
     for _ in range(64):
