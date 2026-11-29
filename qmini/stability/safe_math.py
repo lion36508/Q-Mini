@@ -64,7 +64,11 @@ def softcap_logits(logits: torch.Tensor, cap: float = 30.0) -> torch.Tensor:
     """Smoothly bound logits to (-cap, cap), returning the input dtype."""
     _validate_eps(cap, "cap")
     cf = float(cap)
-    return (cf * torch.tanh(logits.float() / cf)).to(dtype=logits.dtype)
+    margin = 1e-3 if logits.dtype in (torch.float16, torch.bfloat16) else 1e-6
+    unit = torch.tanh(logits.float() / cf).clamp(
+        min=-1.0 + margin, max=1.0 - margin
+    )
+    return (cf * unit).to(dtype=logits.dtype)
 
 
 def output_z_loss(logits: torch.Tensor, coef: float = 1e-4) -> torch.Tensor:
