@@ -1256,10 +1256,8 @@ def test_alu_rule_trace_requires_valid_registers_and_four_targets():
     )
     try:
         alu.rule_trace_loss(hidden, invalid, targets)
-    except Exception as exc:
-        # policy logits can still be built, but the model-level API must not
-        # pretend an all-invalid scratchpad is executable training data.
-        assert isinstance(exc, (ValueError, RuntimeError)) or "tensor" in str(exc)
+    except ValueError as exc:
+        assert "initialized registers" in str(exc)
     else:
         raise AssertionError("Invalid ALU trace registers were accepted")
     valid = invalid.clone()
