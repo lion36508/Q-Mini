@@ -787,7 +787,7 @@ class CausalSinkhornRouter(nn.Module):
             raise ValueError("Invalid Sinkhorn temperature, EMA or bias LR.")
         self.n_experts, self.top_k, self.tau = n_experts, top_k, tau
         self.rho, self.sinkhorn_iters, self.bias_lr = rho, sinkhorn_iters, bias_lr
-        self.proj = nn.Linear(d_model, n_experts)
+        self.proj = GroupLiquidLinear(d_model, n_experts)
         self.register_buffer("expert_bias", torch.zeros(n_experts))
         self.register_buffer("ema_load", torch.full((n_experts,), 1.0 / n_experts))
 
@@ -874,9 +874,9 @@ class ManifoldHyperConnection(nn.Module):
         self.d_model = d_model
         self.streams = _positive_int(streams, "streams")
         self.iterations = _positive_int(iterations, "iterations")
-        self.map = nn.Linear(d_model, self.streams * self.streams)
-        self.pre = nn.Linear(d_model, self.streams)
-        self.post = nn.Linear(d_model, self.streams)
+        self.map = GroupLiquidLinear(d_model, self.streams * self.streams)
+        self.pre = GroupLiquidLinear(d_model, self.streams)
+        self.post = GroupLiquidLinear(d_model, self.streams)
 
     def forward(self, x):
         # x: [B,T,S,D]
@@ -1012,10 +1012,10 @@ class TrainableScratchpadALU(nn.Module):
         super().__init__()
         d_model = _positive_int(d_model, "d_model")
         self.n_slots = _positive_int(n_slots, "n_slots")
-        self.op = nn.Linear(d_model, len(self.OPS))
-        self.src1 = nn.Linear(d_model, n_slots)
-        self.src2 = nn.Linear(d_model, n_slots)
-        self.dst = nn.Linear(d_model, n_slots)
+        self.op = GroupLiquidLinear(d_model, len(self.OPS))
+        self.src1 = GroupLiquidLinear(d_model, self.n_slots)
+        self.src2 = GroupLiquidLinear(d_model, self.n_slots)
+        self.dst = GroupLiquidLinear(d_model, self.n_slots)
         self.num_encoder = FourierNumericalEncoder(d_model)
 
     def policy_logits(self, h, valid):
@@ -1299,7 +1299,7 @@ class GlobalWorkspaceBridge(nn.Module):
         self.projections = nn.ModuleList([
             GroupLiquidLinear(d_model, d_model, bias=False) for _ in range(self.max_modules)
         ])
-        self.salience = nn.Linear(d_model, 1, bias=False)
+        self.salience = GroupLiquidLinear(d_model, 1, bias=False)
         self.output_norm = nn.LayerNorm(d_model)
 
     def forward(self, modules):
@@ -1340,7 +1340,7 @@ class FourierNumericalEncoder(nn.Module):
         )
         feature_dim = 5 + 4 * n_freq
         self.norm = nn.LayerNorm(feature_dim)
-        self.projection = nn.Linear(feature_dim, d_model, bias=False)
+        self.projection = GroupLiquidLinear(feature_dim, d_model, bias=False)
 
     def forward(self, value_f64: torch.Tensor, valid: torch.Tensor):
         value = torch.where(torch.isfinite(value_f64), value_f64, 0.0).clamp(-1e15, 1e15)
