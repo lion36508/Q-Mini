@@ -1306,7 +1306,12 @@ class QMiniLDLv5(nn.Module):
                     for i in range(count))
         final = self.final_norm(final + anchor)
         logits = F.linear(final, self.embedding.weight)
-        out = {"logits": logits, "h_final": final, "ponder_probs": probs}
+        out = {
+            "logits": logits,
+            "h_final": final,
+            "ponder_probs": probs,
+            "ponder_steps": len(route_assignments),
+        }
         out_states = {
             "memory": mem_state,
             "induction": copy_state,
