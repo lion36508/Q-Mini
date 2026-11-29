@@ -1486,6 +1486,7 @@ def train_one_batch(
     healer: Optional["AutoHealCircuitBreaker"] = None,
     max_grad_norm: float = 1.0,
     forward_kwargs: Optional[dict[str, Any]] = None,
+    return_states: bool = False,
 ):
     """One explicit train step with CE-first PCGrad and optional auto-heal.
 
@@ -1520,12 +1521,15 @@ def train_one_batch(
     if should_step:
         optimizer.step()
     optimizer.zero_grad(set_to_none=True)
-    return {
+    metrics = {
         "loss": float(output["loss"].detach()),
         "ce_loss": float(output["ce_loss"].detach()),
         "grad_norm": float(grad_norm.detach()),
         "updated": bool(should_step),
     }
+    if return_states:
+        metrics["states"] = _detach_tree(output.get("states"))
+    return metrics
 
 
 
@@ -1544,6 +1548,8 @@ def train_stream(
     checkpoint_every: int = 100,
     checkpoint_metadata: Optional[dict[str, Any]] = None,
     forward_kwargs_fn: Optional[Callable[[Any, int], dict[str, Any]]] = None,
+    carry_states: bool = False,
+    initial_states: Optional[dict[str, Any]] = None,
 ):
     """Train batches until exhaustion or the caller-selected step count.
 
@@ -1564,12 +1570,14 @@ def train_stream(
     successful_updates = 0
     processed = 0
     last_metrics = None
+    stream_states = _detach_tree(initial_states) if initial_states is not None else None
 
     def _save():
         if checkpoint_path is not None:
             save_ldl_checkpoint(
                 checkpoint_path, model, optimizer, scheduler, healer,
                 step=step, metadata=checkpoint_metadata,
+                stream_states=stream_states if carry_states else None,
             )
 
     try:
@@ -1594,12 +1602,19 @@ def train_stream(
                 callback_kwargs = forward_kwargs_fn(batch, step + 1)
                 if callback_kwargs is not None:
                     extra_kwargs.update(callback_kwargs)
+            if carry_states:
+                if "states" in extra_kwargs:
+                    raise ValueError("When carry_states=True, states are managed by train_stream.")
+                if stream_states is not None:
+                    extra_kwargs["states"] = stream_states
 
             metrics = train_one_batch(
                 model, optimizer, input_ids, targets, eos_mask=eos_mask,
                 shield=shield, healer=healer, max_grad_norm=max_grad_norm,
-                forward_kwargs=extra_kwargs,
+                forward_kwargs=extra_kwargs, return_states=carry_states,
             )
+            if carry_states:
+                stream_states = metrics.pop("states")
             step += 1
             processed += 1
             if metrics["updated"]:
@@ -1619,6 +1634,7 @@ def train_stream(
         "processed_batches": processed,
         "successful_updates": successful_updates,
         "last_metrics": last_metrics,
+        "final_states": stream_states if carry_states else None,
         "checkpoint_path": None if checkpoint_path is None else str(checkpoint_path),
     }
 
@@ -1878,6 +1894,7 @@ def save_ldl_checkpoint(
     healer: Optional[AutoHealCircuitBreaker] = None,
     step: int = 0,
     metadata: Optional[dict[str, Any]] = None,
+    stream_states: Optional[dict[str, Any]] = None,
 ):
     """Atomically save all training state required for deterministic resumption."""
     if step < 0:
@@ -1893,6 +1910,7 @@ def save_ldl_checkpoint(
         "scheduler": None if scheduler is None else _cpu_tree(scheduler.state_dict()),
         "healer": None if healer is None else healer.state_dict(),
         "metadata": copy.deepcopy(metadata or {}),
+        "stream_states": _cpu_tree(stream_states),
         "rng": {
             "python": random.getstate(),
             "numpy": np.random.get_state(),
@@ -1975,12 +1993,41 @@ def load_ldl_checkpoint(
         torch.set_rng_state(rng["torch_cpu"].cpu())
         if torch.cuda.is_available() and rng.get("torch_cuda") is not None:
             torch.cuda.set_rng_state_all(rng["torch_cuda"])
+    model_device = next(model.parameters()).device
+    stream_states = payload.get("stream_states")
+    if stream_states is not None:
+        stream_states = _tree_to_device(stream_states, model_device)
     return {
         "step": step,
         "metadata": copy.deepcopy(payload.get("metadata") or {}),
+        "stream_states": stream_states,
         "format": payload["format"],
         "version": payload["version"],
     }
+
+
+def _tree_to_device(value, device):
+    if torch.is_tensor(value):
+        return value.to(device=device)
+    if isinstance(value, dict):
+        return {k: _tree_to_device(v, device) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_tree_to_device(v, device) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_tree_to_device(v, device) for v in value)
+    return copy.deepcopy(value)
+
+
+def _detach_tree(value):
+    if torch.is_tensor(value):
+        return value.detach()
+    if isinstance(value, dict):
+        return {k: _detach_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_detach_tree(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_detach_tree(v) for v in value)
+    return copy.deepcopy(value)
 
 
 def _clone_tree(value):
