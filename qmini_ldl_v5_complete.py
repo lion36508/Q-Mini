@@ -1157,8 +1157,10 @@ class QMiniLDLv5(nn.Module):
     def __init__(self, vocab_size=256, d_model=128, d_hidden=256, n_banks=4,
                  top_banks=2, n_slots=64, max_loops=4, chunk_size=16):
         super().__init__()
-        if d_model % 2:
-            raise ValueError("d_model must be even.")
+        if vocab_size < 2 or d_model < 2 or d_model % 2 or d_hidden < 1:
+            raise ValueError("vocab_size >= 2, d_model >= 2 even, and d_hidden >= 1 are required.")
+        if max_loops < 1 or chunk_size < 1:
+            raise ValueError("max_loops and chunk_size must be positive.")
         self.vocab_size, self.d_model, self.max_loops = vocab_size, d_model, max_loops
         self.embedding = nn.Embedding(vocab_size, d_model)
         self.embedding.weight._is_embedding = True
@@ -1205,8 +1207,18 @@ class QMiniLDLv5(nn.Module):
                 run_alu=False, alu_registers=None, alu_valid=None,
                 alu_command=None, alu_sample=False, alu_rewards=None,
                 alu_old_log_prob=None, input_embedding_perturbation=None):
-        if input_ids.ndim != 2:
-            raise ValueError("input_ids must have shape [batch, sequence].")
+        if input_ids.ndim != 2 or input_ids.shape[0] < 1 or input_ids.shape[1] < 1:
+            raise ValueError("input_ids must have non-empty shape [batch, sequence].")
+        if targets is not None:
+            targets = torch.as_tensor(targets, device=input_ids.device, dtype=torch.long)
+            if targets.shape != input_ids.shape:
+                raise ValueError("targets must have the same [batch, sequence] shape as input_ids.")
+        if eos_mask is not None:
+            eos_mask = torch.as_tensor(eos_mask, device=input_ids.device, dtype=torch.bool)
+            if eos_mask.shape != input_ids.shape:
+                raise ValueError("eos_mask must have the same [batch, sequence] shape as input_ids.")
+        if n_loops is not None and int(n_loops) < 1:
+            raise ValueError("n_loops must be positive or None.")
         h = self.embedding(input_ids)
         if input_embedding_perturbation is not None:
             if input_embedding_perturbation.shape != h.shape:
@@ -2175,8 +2187,10 @@ class LosslessMTPSpeculativeDecoder:
     """Exact speculative sampling with state held AFTER token-1, not token-2."""
     @torch.no_grad()
     def step(self, model, last_token, states=None, temperature=1.0):
-        if last_token.shape[0] != 1 or temperature <= 0:
-            raise ValueError("Decoder currently requires batch size 1 and temperature > 0.")
+        if last_token.ndim != 2 or last_token.shape[0] != 1 or last_token.shape[1] < 1:
+            raise ValueError("Decoder currently requires last_token with shape [1, positive_length].")
+        if not math.isfinite(float(temperature)) or temperature <= 0:
+            raise ValueError("Decoder temperature must be finite and positive.")
         first = model(last_token, states=states)
         p1 = torch.softmax(first["logits"][:, -1].float() / temperature, dim=-1)
         tok1 = torch.multinomial(p1, 1)
