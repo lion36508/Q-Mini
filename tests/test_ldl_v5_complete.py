@@ -466,3 +466,21 @@ def test_causal_sinkhorn_router_stream_suffix_does_not_change_prefix():
     i2, w2 = router(y)
     assert torch.equal(i1[:, :7], i2[:, :7])
     assert torch.allclose(w1[:, :7], w2[:, :7], atol=1e-7)
+
+
+
+def test_induction_copy_value_projection_receives_training_gradient():
+    from qmini_ldl_v5_complete import InductionCopyCircuit
+
+    torch.manual_seed(71)
+    circuit = InductionCopyCircuit(32, n_slots=8, threshold=0.5)
+    x = torch.randn(2, 4, 32)
+    x[:, 1] = x[:, 0]
+    retrieved, _ = circuit(x)
+    loss = retrieved[:, 1].square().mean()
+    loss.backward()
+    assert circuit.value_proj.weight.grad is not None
+    assert torch.isfinite(circuit.value_proj.weight.grad).all()
+    assert circuit.value_proj.weight.grad.abs().sum() > 0
+    assert circuit.key_proj.weight.grad is not None
+    assert circuit.key_proj.weight.grad.abs().sum() > 0
