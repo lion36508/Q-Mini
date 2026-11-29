@@ -1860,7 +1860,7 @@ def train_stream(
 
             metrics = train_one_batch(
                 model, optimizer, input_ids, targets, eos_mask=eos_mask,
-                eos_mask=eos_mask, n_loops=n_loops,
+                n_loops=n_loops,
                 shield=shield, healer=healer, consolidator=consolidator,
                 max_grad_norm=max_grad_norm, forward_kwargs=extra_kwargs,
                 return_states=carry_states,
