@@ -108,6 +108,13 @@ def sample_tilted_compound_poisson(
 
     count_tensor = torch.poisson(expected_count, generator=generator)
     count = int(count_tensor.detach().cpu())
+    # Bound the realized Poisson sample as well as its expectation: a random
+    # upper-tail draw can exceed the mean-based allocation estimate.
+    if count > max_events:
+        raise ValueError(
+            f"Realized event count {count} exceeds max_events={max_events}; "
+            "increase the explicit cap or reduce the event rate."
+        )
     if count:
         event_times = torch.sort(
             torch.rand(count, dtype=mark_values.dtype, device=mark_values.device, generator=generator)
