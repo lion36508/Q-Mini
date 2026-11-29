@@ -139,6 +139,25 @@ class CausalSinkhornRouter(nn.Module):
                 self.previous_step_load.copy_(previous)
                 self.has_previous_step.fill_(True)
 
+    @torch.no_grad()
+    def update_load_bias(self, expert_load: torch.Tensor) -> None:
+        """Apply one auxiliary-loss-free load-bias update after a complete batch.
+
+        For chunked T=1 training, aggregate expert_load across the complete
+        logical sequence and call this once after the final chunk. This keeps
+        route decisions identical to a full T>1 causal pass.
+        """
+        if expert_load.shape != (self.n_experts,):
+            raise ValueError("expert_load has an incompatible shape.")
+        if self.gamma_b <= 0:
+            return
+        target_load = float(self.top_k) / float(self.n_experts)
+        load = expert_load.detach().to(
+            device=self.expert_bias.device, dtype=torch.float32
+        )
+        self.expert_bias.add_(self.gamma_b * torch.sign(target_load - load))
+        self.expert_bias.clamp_(-self.bias_max, self.bias_max)
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -258,15 +277,11 @@ class CausalSinkhornRouter(nn.Module):
 
         # Auxiliary-loss-free load-bias update. It changes selection in future
         # forwards only; it never changes the selected tokens' gating weights.
-        if self.training and self.gamma_b > 0:
-            target_load = float(self.top_k) / float(self.n_experts)
-            with torch.no_grad():
-                self.expert_bias.add_(
-                    self.gamma_b * torch.sign(
-                        target_load - expert_load.to(self.expert_bias.device)
-                    )
-                )
-                self.expert_bias.clamp_(-self.bias_max, self.bias_max)
+        # A full-sequence training call updates bias once after routing. A
+        # one-token streaming call does not update it mid-sequence; chunked
+        # callers aggregate load and invoke update_load_bias() at sequence end.
+        if self.training and self.gamma_b > 0 and length > 1 and state is None:
+            self.update_load_bias(expert_load)
 
         return CausalRoutingOutput(
             weights=selected_weights,
