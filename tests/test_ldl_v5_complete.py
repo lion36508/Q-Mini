@@ -1900,3 +1900,22 @@ def test_model_accepts_ignore_index_targets_outside_vocabulary():
     targets = torch.tensor([[2, -100, 4, -100]])
     result = model(ids, targets=targets)
     assert torch.isfinite(result["loss"])
+
+
+
+def test_model_persists_explicit_alu_register_initialization_without_execution():
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    ).eval()
+    ids = torch.randint(0, 16, (1, 3))
+    registers = torch.zeros(1, 32, dtype=torch.float64)
+    valid = torch.zeros(1, 32, dtype=torch.bool)
+    registers[0, 5] = 123.0
+    valid[0, 5] = True
+    with torch.no_grad():
+        result = model(
+            ids, alu_registers=registers, alu_valid=valid, run_alu=False
+        )
+    assert torch.equal(result["states"]["alu_registers"], registers)
+    assert torch.equal(result["states"]["alu_valid"], valid)
