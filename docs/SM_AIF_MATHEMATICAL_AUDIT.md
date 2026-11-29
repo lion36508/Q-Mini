@@ -1,200 +1,196 @@
 # SM-AIF mathematical audit and implementation boundary
 
-**Status: research hypothesis / experimental synthesis.** The submitted SM-AIF description combines several established mathematical tools, but it does not yet define one closed, fully specified theory or demonstrate the claimed end-to-end capabilities. This audit records which identities are valid, which conclusions require extra assumptions, and what the first code prototype does and does not implement.
+**Status: isolated research prototype, not a validated unified cognitive architecture.** This document distinguishes the mathematical identities, executable finite-dimensional primitives, and unimplemented claims. The default Q-Mini model path remains unchanged.
 
-## Executive assessment
+## Executive result
 
-The defensible route is to treat SM-AIF as a modular research programme. Start with operators whose invariants can be checked exactly, then test learning and task performance, and only then make complexity or energy claims. The current Q-Mini forward path is deliberately left unchanged in this branch.
+SM-AIF is currently a research programme assembled from several established areas. There is not yet one complete variational action, one closed state-transition law, or one tested agent that operationally joins all seven pillars. The implementation is isolated under qmini.research.sm_aif so that primitives can be tested without changing Q-Mini training, Q2-v2 export, or default inference.
 
-The repository baseline is already an attention-free causal-convolution plus diagonal state-space model with sparse Top-1 experts and Q2-v2 deployment weights. Its recurrent state is a compressed learned state, not a lossless transcript, and its weights are not modified during ordinary inference. SM-AIF experiments therefore live under qmini.research.sm_aif and are opt-in.
+The current branch includes reference implementations for:
+- degree-0 graph cellular-sheaf coboundaries and Euclidean/weighted finite-dimensional Hodge Laplacians;
+- projected algebraic GENERIC operators and numerical invariant reports;
+- finite categorical variational free energy and one explicit risk/ambiguity expected-free-energy convention;
+- entropically regularized discrete optimal transport (Sinkhorn) and a debiased Sinkhorn divergence;
+- exact finite discrete DAG joint, marginal, posterior, and hard-intervention enumeration;
+- bipolar MAP/VSA binding, bundling, permutation, and cosine retrieval;
+- finite-activity Esscher-tilted compound-Poisson terminal sampling with a Brownian increment;
+- a single-neuron LIF e-prop-style eligibility-trace update;
+- exact one-half-space projection and Dykstra projection onto finite intersections of affine half-spaces.
+
+These are separate, explicitly scoped components. Their presence does not prove that one end-to-end SM-AIF agent learns, reasons better, or consumes less energy.
 
 ## 1. Circuit complexity: the central claim is not proved
 
-There are formal results showing that certain fixed-depth, log-precision Transformer families can be simulated by uniform constant-depth threshold circuits, giving a TC0 upper bound for the language-recognition setting studied. Separate results connect tracking non-solvable finite automata (including S5-type examples) to the open separation between TC0 and NC1. These are conditional lower bounds for carefully specified computational models, not a theorem that every modern language model, recurrent system, tool-using agent, or iterative decoder is incapable of such tasks.
+There are formal results showing that certain fixed-depth, log-precision Transformer families can be simulated by uniform constant-depth threshold circuits, giving a TC0 upper bound for the language-recognition setting studied. Separate results connect tracking non-solvable finite automata (including S5-type examples) to the open separation between TC0 and NC1. These are conditional results for carefully specified computational models, not a theorem that every modern language model, recurrent system, iterative decoder, or tool-using agent is incapable of such tasks.
 
 Three distinctions must remain explicit:
 
 1. A fixed-depth, single-pass model is not the same computational object as an autoregressive system that performs a number of serial decode steps growing with input length.
-2. A finite-dimensional non-commutative flow does not, by itself, prove an NC1 lower bound or a TC0 separation. The precision, state encoding, time discretization, number of iterations, and input/output maps all matter.
-3. The conjecture TC0 != NC1 remains unproved. Any SM-AIF claim of exceeding TC0 needs a formal machine/circuit model and a reduction or a reproducible empirical result on a clearly specified task.
-
-The S5 word problem and Boolean formula value problem are useful stress tests, but benchmark success alone is not a proof of a complexity-class separation.
+2. A finite-dimensional non-commutative flow does not, by itself, prove an NC1 lower bound or a TC0 separation. Precision, state encoding, time discretization, iteration count, and input/output maps all matter.
+3. The conjecture TC0 != NC1 remains unproved. Any SM-AIF claim of exceeding TC0 needs a formal machine/circuit model and a reduction. Benchmark success alone cannot prove a complexity-class separation.
 
 Reference: [Merrill, Sabharwal & Smith (2022), Saturated Transformers are Constant-Depth Threshold Circuits](https://aclanthology.org/2022.tacl-1.49/).
 
-## 2. GENERIC / metriplectic dynamics: the algebraic core
+## 2. GENERIC / metriplectic dynamics: algebraic conditions versus a Poisson structure
 
-For a finite-dimensional state z, the GENERIC form is
+For finite-dimensional state z, the GENERIC form is
 
 \[
 \dot z = L(z)\nabla E(z) + M(z)\nabla S(z),
 \]
 
-with the structural conditions
+with
 
 \[
-L^T=-L,\qquad M^T=M\succeq 0,\qquad
+L^T=-L,\qquad M^T=M\succeq0,\qquad
 L\nabla S=0,\qquad M\nabla E=0.
 \]
 
-They imply
+These imply
 
 \[
-\frac{dE}{dt}=\nabla E^T\dot z=0,
-\qquad
-\frac{dS}{dt}=\nabla S^T\dot z
-=\nabla S^T M\nabla S\geq 0.
+\frac{dE}{dt}=0,\qquad
+\frac{dS}{dt}=\nabla S^T M\nabla S\geq0.
 \]
 
-For the first identity, the skew term contributes zero and the dissipative term vanishes by M grad(E)=0. For the second, the reversible term vanishes by L grad(S)=0 and positive-semidefiniteness gives the inequality.
-
-A constructive finite-dimensional parameterization is
+A finite-dimensional algebraic parameterization is
 
 \[
 P_f^\perp=I-\frac{\nabla f\nabla f^T}{\|\nabla f\|^2},
-\quad
-L=P_S^\perp A P_S^\perp,
-\quad
-M=P_E^\perp GG^T P_E^\perp,
+\quad L=P_S^\perp A P_S^\perp,
+\quad M=P_E^\perp GG^T P_E^\perp,
 \]
 
-where A is skew-symmetric and G is an arbitrary real matrix. On a domain where both gradients are nonzero, this guarantees the algebraic degeneracy conditions and M positive-semidefinite, up to numerical precision.
+where A is skew-symmetric and the two gradients are nonzero. This constructs the skew, positive-semidefinite, and degeneracy properties up to floating-point error.
 
-**Important qualification:** skew-symmetry alone does not make a state-dependent L a valid Poisson tensor. A Poisson structure must also satisfy the Jacobi identity (and the appropriate regularity/Leibniz conditions). The projected construction above is an algebraic GENERIC prototype; it does not prove Jacobi for a general learned A(z). If the gradients approach zero, the projector also becomes ill-conditioned and requires an explicitly designed degenerate-state treatment.
+**Important qualification:** skew-symmetry alone does not make a state-dependent L a valid Poisson tensor. The Jacobi identity and suitable regularity/Leibniz conditions are also required. The projected construction does not prove Jacobi for a learned A(z). It also does not establish symplecticity or Euclidean volume preservation for an arbitrary state-dependent field. The present code reports algebraic residuals only; it does not integrate a full structure-preserving trajectory.
 
-Likewise, symplecticity and volume preservation do not follow from an arbitrary skew matrix field. They require the appropriate non-degenerate Poisson/symplectic structure and flow assumptions. A Lie-Poisson system can be degenerate and does not generally preserve ordinary Euclidean volume.
+If either gradient approaches zero, the orthogonal projector becomes ill-conditioned. The current constructor explicitly rejects numerically degenerate gradients rather than silently dividing by a small norm. A continuous extension at critical points remains an open design choice.
 
 References: [GENERIC formulation and degeneracy conditions](https://www.sciencedirect.com/science/article/pii/S0378437115007712); [nonequilibrium statistical mechanics overview](https://doi.org/10.1515/jnet-2020-0068).
 
 ## 3. Landauer accounting: reversible is not zero-energy hardware
 
-At 300 K, the single-bit Landauer heat scale is
+At 300 K, the single-bit Landauer heat scale is approximately
 
 \[
-k_B T\ln 2 \approx 2.871\times 10^{-21}\;\mathrm{J}.
+k_B T\ln 2 \approx 2.871\times10^{-21}\;\mathrm{J}.
 \]
 
-This is a lower bound for logically irreversible erasure in the appropriate thermodynamic setting, not a universal energy-per-FLOP bound. Multiplying it by 50 to obtain a notional FLOP cost is valid only under the explicit assumption that the operation irreversibly erases 50 independent bits. There is no universal mapping from one FLOP to 50 bit erasures.
+This is a lower bound for logically irreversible erasure in the applicable thermodynamic setting, not a universal energy-per-FLOP bound. Multiplying it by 50 produces a notional operation cost only under the explicit assumption that an operation irreversibly erases 50 independent bits. There is no universal mapping from one FLOP to 50 bit erasures.
 
-Logical reversibility can avoid the Landauer erasure cost for the reversible part of an algorithm, but it does not mean zero physical energy: finite-time control, switching, error correction, readout, communication, leakage, and heat-bath coupling still matter. Hardware comparisons must therefore report measured joules per token or per task under a stated workload, precision, device, and measurement method.
+Logical reversibility can avoid the Landauer erasure cost for the reversible portion of a computation. It does not make hardware energy zero: finite-time control, switching, error correction, readout, communication, leakage, and heat-bath coupling still consume energy. Hardware comparisons must measure joules per token or task on stated devices and workloads.
 
 References: [Landauer principle overview](https://plato.stanford.edu/entries/information-entropy/); [Fundamental Energy Requirement of Reversible Quantum Operations (2021)](https://doi.org/10.1103/PhysRevX.11.021014).
 
-## 4. Sheaf Laplacians: valid local algebra, but persistence and semantics are missing
+## 4. Cellular sheaves and Hodge Laplacians
 
-For a finite-dimensional cellular sheaf, restriction maps determine a cochain differential. For an oriented graph edge e=(u,v), one common degree-0 discrepancy is
+For an oriented graph edge e=(u,v), the degree-0 discrepancy is
 
 \[
 (\delta_0 x)_e=R_{v\to e}x_v-R_{u\to e}x_u.
 \]
 
-For a cochain complex with inner products, the degree-k Hodge Laplacian is
+For Euclidean cochain inner products,
 
 \[
 \Delta_k=\delta_{k-1}\delta_{k-1}^T+
 \delta_k^T\delta_k.
 \]
 
-It is symmetric positive-semidefinite, and its kernel consists of harmonic cochains. For degree zero, ker(delta_0) is the space of global sections.
+For non-Euclidean positive-definite Gram matrices H_k, the transpose is replaced by the metric adjoint. The implemented weighted operator is self-adjoint in the degree-k metric; it need not be symmetric in the ordinary coordinate inner product.
 
-This does not automatically make nonzero cohomology a detector of every semantic contradiction. The meaning of a stalk, restriction map, and obstruction must be defined for the task. A persistent sheaf Laplacian additionally needs a filtration and compatible inclusion/restriction maps; merely writing an interval-indexed symbol does not specify the persistent operator.
+The implementation constructs only a finite graph's degree-0 coboundary. It does not yet construct arbitrary filtered simplicial complexes, higher-degree restriction maps, a persistent sheaf Laplacian, or a sparse large-scale GPU operator. Nonzero cohomology is not automatically a semantic contradiction detector: stalks, restriction maps, and obstruction semantics must be defined for each task.
 
-The initial prototype provides a small dense reference coboundary builder and Hodge Laplacian. It is not a sparse GPU implementation and does not implement persistent sheaf cohomology.
+## 5. Active inference and expected free energy
 
-## 5. Active inference, Wasserstein geometry and TUR: definitions need tightening
-
-Variational free energy can be written as
+For a finite categorical latent state, the code evaluates
 
 \[
-F[q]=\mathbb E_q[\log q(s)-\log p(o,s)]
-= D_{KL}(q(s)\|p(s\mid o))-\log p(o).
+F[q]=\sum_s q(s)\left(\log q(s)-\log p(o,s)\right)
+=D_{KL}(q(s)\|p(s\mid o))-\log p(o).
 \]
 
-This identity depends on the chosen generative model and variational family. Expected-free-energy decompositions vary by convention and must state exactly how risk, ambiguity, epistemic value, and preferences are defined. A phrase such as metacognitive particles is not yet a mathematical object until its state space, conditional-independence structure, and update rule are specified.
-
-The Benamou-Brenier dynamic formulation gives a kinetic-action characterization of W2:
+Its categorical expected-free-energy routine uses the explicitly declared convention
 
 \[
-W_2^2(p_0,p_\tau)
-=\inf_{(p_t,v_t)}
-\int_0^\tau\!\int \|v_t(x)\|^2p_t(x)\,dx\,dt,
+G= D_{KL}(q(o)\|p_{pref}(o))
++\mathbb E_{q(s)}[H(p(o\mid s))].
 \]
 
-subject to the continuity equation and endpoint constraints (with conventions determining whether a factor of 1/2 is included). This is a transport action, not automatically thermodynamic entropy production. A physical dissipation statement requires a specified mobility, temperature, stochastic dynamics, and constitutive law.
+It reports mutual information I(S;O) separately as an epistemic diagnostic. Expected-free-energy decompositions vary by convention; the function does not implement a hierarchical generative model, policy posterior, nested Markov blankets, or a complete self-directed agent.
 
-Wasserstein and Fisher-Rao geometries are distinct geometries on probability distributions; they are not generally identical merely because a system is near equilibrium. Any claimed local equivalence needs a model-specific metric calculation.
+## 6. Wasserstein transport and thermodynamic claims
 
-The steady-state thermodynamic uncertainty relation constrains current fluctuations under particular stochastic-dynamics assumptions. The proposed mutual-information inequality I < log(1+Sigma) is not a generic corollary of the standard TUR as written. It needs a precise definition of I and Sigma, the stochastic process class, and a derivation.
+The Benamou-Brenier dynamic formulation characterizes W2 through a kinetic transport action subject to a continuity equation. The implemented discrete Sinkhorn solver instead computes an entropically regularized coupling. Its cost under that coupling is an approximation to W2 squared, not the exact unregularized Wasserstein distance. The entropy-regularized objective and marginal residual are reported separately; non-convergence is exposed.
+
+Wasserstein and Fisher-Rao geometries are distinct and are not generally identical near equilibrium without a model-specific derivation. The steady-state thermodynamic uncertainty relation constrains current fluctuations under particular stochastic-process assumptions. The proposed mutual-information inequality I < log(1+Sigma) is not a generic corollary of the standard TUR as written.
 
 References: [Wasserstein and Fisher-Rao geometries](https://www.sciencedirect.com/science/article/abs/pii/S0022247X24003573); [information geometry of Wasserstein statistics](https://link.springer.com/article/10.1007/s41884-024-00139-y).
 
-## 6. Bayesian lenses and topos causal models: promising language, no operational semantics yet
+## 7. Finite causal models versus Bayesian lenses and toposes
 
-A Bayesian lens must specify the category, objects, stochastic maps, disintegration assumptions, and the exact reverse/update map. A reverse Bayesian update is generally prior-dependent and may be undefined where the relevant marginal probability is zero. Composition up to almost-equality needs a measure-theoretic statement.
+The finite causal module enumerates a user-specified, topologically ordered discrete DAG. It implements exact joint distributions, marginals, evidence conditioning, and hard interventions do(X=x) by replacing the intervened node's conditional mechanism. Its cost is exponential in the number of nodes and it is a correctness reference for small examples.
 
-Similarly, a topos model does not implement Pearl's do-calculus merely by interpreting interventions as subobjects. The causal graph, intervention semantics, observational/interventional distributions, and soundness theorem must be specified. These components remain a formal research design, not implemented code.
+This is not a dependent Bayesian lens implementation and not a topos causal model. A Bayesian lens needs a precise category, objects, stochastic channels, disintegration assumptions, and prior-dependent reverse/update maps. A topos model does not implement Pearl's do-calculus merely by interpreting interventions as subobjects; intervention semantics and a soundness argument are still needed.
 
-## 7. MERA and VSA: useful representations, no automatic language compression theorem
+## 8. MERA and VSA
 
-MERA is well motivated for certain multiscale and critical systems with logarithmic entanglement scaling. It does not imply that arbitrary natural-language dependencies can be compressed by 100x at a fixed quality level. A trained tensor-network module would need matched-compute and held-out-quality comparisons.
+The implemented VSA functions provide bipolar MAP binding, majority bundling, permutation, and cosine retrieval. They do not establish a universal memory-capacity or deep symbolic-composition guarantee. Capacity depends on dimension, code family, bundle size, nesting depth, noise, and retrieval threshold.
 
-VSA/HDC operations can be cheap and robust in high-dimensional representations, but capacity depends on dimension, code family, number of bundled items, noise, and retrieval threshold. The O(D) cost of one vector operation is not a proof that deep symbolic composition is reliable or that total memory traffic is negligible.
+MERA is not implemented. A credible MERA component needs a concrete tensor-network parameterization, contraction plan, boundary conditions, and a matched-quality compression experiment. A claim of 100x language-model parameter compression is not justified by the name of the architecture.
 
-## 8. Event-driven jumps, e-prop and test-time adaptation
+## 9. Event-driven jumps and e-prop
 
-A tilted Lévy jump measure requires integrability and absolute-continuity conditions for the change of measure. The exponential tilt is not automatically a valid Lévy measure for every potential phi and base measure.
+The jump sampler implements a finite-activity, discrete-mark Esscher-tilted compound-Poisson process with a Brownian terminal increment. It correctly changes both the total jump intensity and normalized mark distribution under the finite-support tilt. It does not simulate arbitrary or infinite-activity Lévy processes and does not implement an end-to-end stochastic neural state trajectory.
 
-e-prop factorizes online recurrent-network learning into local eligibility traces and learning signals. It is designed as an online approximation to BPTT in general; its accuracy depends on the network and learning-signal construction. It is not a blanket proof of exact gradient learning for an arbitrary language model.
-
-Test-time training is an additional learning algorithm, not a safety or nonlinearity guarantee. The current Q-Mini inference contract keeps weights immutable. Any adaptation experiment must be opt-in, bounded, separately checkpointed, and evaluated for forgetting and drift.
+The LIF module implements one local eligibility-trace update using a triangular surrogate derivative and a three-factor learning signal. It is an e-prop-style single-neuron approximation, not exact BPTT, not a complete recurrent SNN, and not language-model training. General e-prop accuracy depends on the network and learning-signal construction.
 
 Reference: [Bellec et al. (2020), A solution to the learning dilemma for recurrent networks of spiking neurons](https://www.nature.com/articles/s41467-020-17236-y).
 
-## 9. CLBF / control barrier functions: conditional safety guarantees
+## 10. Safety filters
 
-For a control-affine system xdot=f(x)+g(x)u, a common CBF condition is
+For one affine half-space, the projection routine returns the exact Euclidean nearest feasible action. For an intersection A u >= b, the multi-constraint routine uses Dykstra's cyclic projection algorithm and raises if it does not converge. This only covers a convex polyhedron defined by affine inequalities.
+
+For a control-affine nonlinear system, a control-barrier-function condition has the form
 
 \[
-L_f h(x)+L_g h(x)u+\alpha(h(x))\geq 0,
+L_f h(x)+L_g h(x)u+\alpha(h(x))\geq0.
 \]
 
-where alpha is an extended class-K function. Under the theorem's regularity assumptions, feasibility, and an initially safe state, satisfying the barrier inequality can ensure forward invariance of the safe set.
+Forward invariance is conditional on the theorem's regularity, feasibility, model, and initial-state assumptions. The code does not implement a general nonlinear CLBF-QP controller, actuator constraints, robust uncertainty bounds, or an AI semantic safety guarantee.
 
-This is a constraint on an explicit dynamical system and admissible controls. It is not a universal semantic safety guarantee for a language model. Multiple constraints, actuator bounds, infeasibility handling, model uncertainty, and discrete-time implementation must be specified. The prototype in this branch only solves the exact Euclidean projection onto one affine half-space, useful as a unit-testable reference filter.
+Reference: [Ames et al., Control Barrier Function Based Quadratic Programs](https://doi.org/10.1109/TAC.2016.2638961).
 
-References: [Ames et al., Control Barrier Function Based Quadratic Programs](https://doi.org/10.1109/TAC.2016.2638961); [analysis of CBF-QP equilibria](https://doi.org/10.1016/j.automatica.2023.111359).
+## 11. Compute and energy table
 
-## 10. Compute and energy table: the current ratios are not benchmark results
+The proposed estimates use assumptions such as 100x effective parameter compression and 2% event activity. Neither has been measured in an SM-AIF implementation. The table also compares FLOPs with loosely defined active operations, which are not commensurate without a workload-specific operation model. Event detection, routing, memory movement, synchronization, readout, and data conversion must be counted.
 
-The proposed SM-AIF estimate is built from assumptions such as 100x effective parameter compression and 2% event activity. Neither is measured in the supplied design. The Transformer side counts FLOPs, while the SM-AIF side is labelled active operations; those units must be normalized before the ratios are interpreted. A sparse event count also needs the cost of event detection, routing, memory movement, tensor construction, synchronization, and output projection.
+Do not report 5,000x–98,000x savings as achieved. A valid comparison must measure quality, joules/task, prefill and decode throughput, peak memory, event activity, and thermal steady-state behavior under matched conditions.
 
-The H100 efficiency figure and biological synaptic-operation comparison also need a cited, workload-matched measurement protocol. Synaptic events and FLOPs are not interchangeable primitive operations. For a credible report, measure:
-- prefill and decode separately;
-- joules/token and joules/task on the same device and precision;
-- peak RAM/VRAM and memory bandwidth;
-- active event fraction and event-detection overhead;
-- quality on frozen held-out tasks;
-- thermal steady-state performance, not only cold-start throughput.
+## Current implementation matrix
 
-Do not describe the tabulated 5,000x–98,000x ratios as achieved savings.
+Implemented and unit-tested reference components:
+- graph cellular-sheaf degree-0 coboundary and metric Hodge Laplacian;
+- projected algebraic GENERIC operators and numerical invariant report;
+- finite categorical variational/expected free-energy terms;
+- entropic discrete Sinkhorn transport;
+- exact small discrete causal DAG interventions;
+- bipolar MAP VSA primitives;
+- finite-support Esscher-tilted compound-Poisson sampling;
+- one-neuron e-prop-style eligibility update;
+- one and multiple affine half-space safety projections.
 
-## Current implementation boundary in this branch
+Not implemented or not yet validated:
+- persistent sheaf Laplacians and higher-dimensional filtered sheaves;
+- a Poisson tensor with a proved Jacobi identity and a structure-preserving time integrator;
+- hierarchical Active Inference, full policy selection, and a coupled online agent;
+- exact unregularized W2 solver and any derived TUR information bound;
+- dependent Bayesian lenses and topos causal inference;
+- MERA integration and measured compression;
+- general/infinite-activity Lévy processes and a full recurrent e-prop-trained network;
+- a complete nonlinear CLBF-QP safety controller;
+- integration of these modules into Q-Mini's production forward/training path;
+- proof of TC0 != NC1, assistant-quality superiority, or measured hardware energy savings.
 
-Implemented as small reference primitives:
-- graph cellular-sheaf degree-0 coboundary construction;
-- finite-dimensional Hodge Laplacian with the cochain condition checked;
-- projected algebraic GENERIC operators satisfying skew/symmetry, PSD, and degeneracy properties;
-- exact projection onto a single affine safety half-space.
-
-Not implemented:
-- persistent sheaf Laplacians or learned semantic sheaves;
-- a Poisson tensor with a proved Jacobi identity;
-- a complete Bayesian Active Inference agent or W2 optimizer;
-- a TUR-derived information bound;
-- dependent Bayesian lenses or topos causal inference;
-- MERA/VSA memory integration;
-- tilted Lévy spiking dynamics or e-prop language-model training;
-- a full nonlinear CLBF-QP controller;
-- an SM-AIF replacement for the Q-Mini sequence mixer.
-
-These boundaries are deliberate. A working unit-tested primitive is more valuable than a seven-pillar architecture whose equations and resource claims cannot yet be reproduced.
+These omissions are explicit. Unit-tested mathematical primitives are not a substitute for a coherent, end-to-end theory or device benchmark.

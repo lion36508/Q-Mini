@@ -1,100 +1,102 @@
 # SM-AIF staged validation plan for Q-Mini
 
-This plan turns the submitted synthesis into testable milestones. All work remains on the research branch until results justify any integration. The existing Q-Mini model, Q2-v2 format, tokenizer, training path, and default inference behavior remain unchanged.
+This plan turns the SM-AIF proposal into isolated experiments. All code remains on the research branch until its mathematical and empirical gates pass. The production Q-Mini model, Q2-v2 format, tokenizer, training loop and inference behavior remain unchanged.
 
 ## Experimental rules
 
-- No external pretrained weights. Initialize all experimental modules from their own configuration and recorded seed.
-- Keep the existing attention-free Q-Mini model as a baseline.
-- Keep experiments opt-in and independently removable.
-- Every claim must name the tested configuration, hardware, dtype, context length, data split, seed, and measurement method.
-- Separate a mathematical invariant test from a task-capability result and from a hardware-performance result.
-- A CI smoke test is not evidence of general intelligence, assistant quality, a complexity-class separation, or energy superiority.
+- No external pretrained weights.
+- Keep the existing attention-free Q-Mini model as the baseline.
+- Keep all SM-AIF experiments opt-in and removable.
+- Name the configuration, dtype, seed, data split, device, and measurement method for every result.
+- Separate mathematical invariants, task accuracy, and hardware measurements.
+- A passing unit test is evidence only for the tested assertion, not for a complete theory or a capability claim.
 
-## Stage 0 — mathematical invariants (first implementation)
+## Stage 0 — finite-dimensional mathematical components
 
-The initial Python reference modules expose the finite-dimensional algebra before any model integration.
+Current reference coverage:
+1. Graph-sheaf edge discrepancies and global-section residuals.
+2. Euclidean and weighted Hodge Laplacian symmetry/self-adjointness, positive-semidefiniteness, and the cochain condition.
+3. Projected GENERIC skew/symmetric/PSD and degeneracy residuals; continuous energy/entropy rates.
+4. Categorical variational-free-energy posterior identity and one declared risk/ambiguity EFE decomposition.
+5. Finite discrete Sinkhorn marginals, transport coupling and convergence diagnostic.
+6. Discrete DAG joint/marginal/posterior computations and hard interventions.
+7. Bipolar VSA binding, bundling, permutation and retrieval.
+8. Finite-activity Esscher-tilted compound-Poisson mark law and terminal jump-diffusion sample.
+9. One-neuron LIF eligibility and three-factor update.
+10. One/multi affine half-space projection.
 
-Acceptance tests:
-1. Sheaf edge discrepancies match hand-computed restriction-map examples.
-2. Hodge Laplacians are symmetric positive-semidefinite within numerical tolerance.
-3. Supplied adjacent coboundary maps satisfy delta_k delta_(k-1)=0.
-4. Projected GENERIC operators satisfy L^T=-L, M^T=M, M positive-semidefinite, L grad(S)=0, and M grad(E)=0.
-5. The resulting vector field satisfies dE/dt=0 and dS/dt>=0 within declared floating-point tolerances.
-6. The one-constraint safety projection is the closest feasible point in Euclidean norm and rejects an infeasible zero-normal constraint.
+Acceptance: all repository tests pass; edge cases for shape, dtype, non-finite input, impossible probability mass, malformed constraints and non-convergence are tested. Passing this stage does not establish a Jacobi-valid Poisson tensor, persistent cohomology, exact W2, or nonlinear closed-loop safety.
 
-These tests establish only the finite-dimensional algebra. They do not prove the Jacobi identity for a learned state-dependent Poisson tensor, persistent cohomology, or nonlinear closed-loop safety.
+## Stage 1 — structure-preserving dynamical systems
 
-## Stage 1 — toy dynamics and ablations
+Next implement a discrete-gradient or other structure-preserving time integrator. Test:
+- conservative-only flow and reversibility error;
+- dissipative-only flow and monotone entropy;
+- combined metriplectic flow with exact energy conservation and non-negative entropy increment;
+- Euler/midpoint/structure-preserving method comparison;
+- step-size, precision, near-degenerate gradient and long-horizon stress tests.
 
-Implement reproducible 2D/3D and then 16D synthetic benchmarks:
-- conservative-only flow: L grad(E), measure energy drift and reversibility error;
-- dissipative-only flow: M grad(S), measure entropy monotonicity and energy conservation;
-- combined metriplectic flow: compare Euler, midpoint, and structure-preserving integrators;
-- ablate the projection, skew symmetry, and PSD factorization to demonstrate which invariant each condition supplies;
-- sweep step size, dtype, gradient norms, and near-degenerate states.
+Acceptance: publish max/RMS energy drift, minimum entropy increment, solver residual, convergence rate and all failed seeds. Do not claim machine-precision invariants for ordinary Euler integration.
 
-Acceptance: report maximum and RMS energy drift, minimum entropy increment, solver error, wall-clock time, and all failed seeds. Do not report machine-precision invariants for an ordinary Euler integrator without measured results.
+## Stage 2 — structured reasoning and causal interventions
 
-## Stage 2 — small structured reasoning experiments
+Use frozen generated datasets:
+- S5 permutation-word tracking;
+- Boolean formula evaluation at increasing depth;
+- finite-state tracking at increasing sequence length;
+- state-reset and causal-recall tests;
+- counterfactual tasks with known discrete structural causal models.
 
-Use deterministic synthetic data with frozen train/validation/test splits:
-- permutation composition and S5 word tracking;
-- Boolean formula evaluation with increasing formula depth;
-- finite-state tracking under long input sequences;
-- causal recall and state-reset tests;
-- counterfactual toy environments with known structural causal models.
+Compare current Q-Mini, explicit recurrent-state baselines, sheaf-augmented features, and iterative controllers at matched data/parameters/compute. Report accuracy by sequence length/depth, calibration, confidence intervals, throughput and peak memory. These comparisons cannot prove TC0 != NC1.
 
-Compare:
-1. current Q-Mini baseline;
-2. Q-Mini plus a recurrent state update only;
-3. Q-Mini plus sheaf consistency features;
-4. Q-Mini plus an explicit iterative controller;
-5. a small event-triggered variant, only after its event cost is measurable.
+## Stage 3 — full Active Inference and metric learning
 
-Report exact accuracy, length/depth scaling, calibration, tokens/second, peak memory, and ablation deltas. Use paired seeds and confidence intervals. These experiments can compare systems; they cannot prove TC0 != NC1.
+Specify:
+- the generative model p(o,s), variational family q(s), and exact estimator;
+- preferences and the risk/ambiguity/epistemic decomposition;
+- temporal policy posterior and state transition model;
+- the role and update rules of metacognitive state.
 
-## Stage 3 — learning and memory
+Compare Sinkhorn-regularized transport against exact small LP reference results to quantify regularization bias. Do not identify entropy-regularized transport with exact W2. Derive any TUR information statement independently.
 
-Only after Stages 0–2:
-- define an explicit generative model p(o,s) and variational family q(s);
-- define the exact free-energy estimator and policy objective, including preference/risk and epistemic terms;
-- compare full BPTT, e-prop, and truncated/local alternatives on a small recurrent task;
-- measure gradient cosine similarity, learning curves, stability, and forgetting;
-- define a bounded, opt-in test-time adaptation state; do not mutate the published base checkpoint;
-- test VSA retrieval error as a function of dimension, bundle size, nesting depth, and noise;
-- add MERA only with a concrete tensor-network parameterization and a matched-quality compression experiment.
+## Stage 4 — VSA and MERA memory
 
-Acceptance: an ablation must show a reproducible improvement over the same-size baseline without silently increasing compute, memory, or training data.
+Measure retrieval error versus vector dimension, number of bundled items, noise, and nesting depth. Implement MERA only after selecting a concrete tensor-network topology, isometry/disentangler constraints, contraction order and objective. Compare against a matched baseline on held-out data; do not assume a fixed compression ratio.
 
-## Stage 4 — control and safety
+## Stage 5 — online learning and jump dynamics
 
-Specify the controlled state, action, dynamics, safe set, and disturbances. Then test:
-- CBF feasibility across all tested states;
+Extend single-neuron e-prop tests to a recurrent multi-neuron SNN. Compare eligibility updates with full BPTT on small tasks using gradient cosine similarity, loss curves, stability, and memory use. Validate the tilted finite-activity sampler against analytic jump-count and mark-distribution moments before considering infinite-activity Lévy processes.
+
+Any test-time adaptation must be opt-in, bounded, separately checkpointed, and evaluated for forgetting and drift. It must not mutate released model weights during ordinary chat.
+
+## Stage 6 — safety
+
+Specify the controlled state, action, dynamics, safe set, constraints and disturbances. Then test:
+- feasibility and solver residuals;
 - safe-set forward invariance from safe initial states;
 - robustness to bounded model error;
-- action-bound compliance;
-- solver failure and fallback behavior;
-- adversarial and out-of-distribution inputs.
+- action bounds and constraint priority;
+- infeasible constraints and fail-safe behavior;
+- adversarial/out-of-distribution states.
 
-A language-model response policy is not itself a control-affine physical system. Any mapping from model output to actions needs a typed tool boundary, permissions, and human confirmation for consequential actions.
+A language-model output is not itself a control-affine physical system. Model outputs require typed tool boundaries, permissions, and confirmation for consequential actions.
 
-## Stage 5 — hardware and energy
+## Stage 7 — Q-Mini integration and hardware
 
-Begin with reproducible CPU/GPU software profiling, then use available edge hardware only after correctness passes:
-- PyTorch reference implementation;
-- optional compiled CPU kernels;
-- event-driven/sparse backend only when it avoids more work than it introduces;
-- report power from an appropriate external meter or documented device telemetry, not FLOP-count extrapolation alone;
-- measure energy per token and per completed task at matched quality;
-- measure ADC/DAC, sensor, memory, communication, and control overhead if analog/photonic/neuro-inspired hardware is ever used.
+Only integrate a primitive after it demonstrates a repeatable held-out improvement. Keep integration behind feature flags and preserve a baseline checkpoint. Then measure:
+- quality under fixed data and compute;
+- prefill and autoregressive decode separately;
+- peak RSS/VRAM and memory bandwidth;
+- joules/token and joules/completed task;
+- event detection, routing, memory traffic, ADC/DAC and readout overhead;
+- sustained thermal performance on actual hardware.
 
-A phone benchmark must include sustained thermal behavior and peak resident memory. A short synthetic kernel benchmark is not an end-to-end device result.
+A small synthetic operator benchmark is not an end-to-end handset or energy result.
 
 ## Decision gates
 
-- **Research-only:** algebraic primitives pass tests, but no end-to-end accuracy/efficiency gain is established.
-- **Experimental integration:** a module has a clear interface and reproducible improvement on held-out tasks with matched compute.
-- **Default integration:** improvement survives multiple seeds, failure analysis, numerical stress tests, and device/resource benchmarks without breaking existing Q-Mini acceptance tests.
+- **Research-only:** mathematical component tests pass, but no end-to-end quality or efficiency advantage is established.
+- **Experimental integration:** the component has a stable interface and a measured, reproducible improvement on held-out tasks.
+- **Default integration:** improvements survive multi-seed, numerical, stress, ablation and device tests without regressing Q-Mini acceptance criteria.
 
-Until those gates are met, keep SM-AIF an isolated research branch rather than replacing the baseline architecture.
+Until those gates pass, SM-AIF remains an isolated research package rather than a replacement for Q-Mini's sequence mixer.
