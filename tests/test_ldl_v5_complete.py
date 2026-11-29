@@ -1352,3 +1352,35 @@ def test_rejected_stream_training_step_does_not_advance_recurrent_state():
             assert left == right
 
     assert_same_tree(result["final_states"], initial)
+
+
+
+def test_qma6_loader_rejects_group_size_or_quantized_layer_mismatch(tmp_path):
+    from qmini_ldl_v5_complete import (
+        GroupLiquidLinear,
+        load_qma_into_model,
+        save_qma_v2,
+    )
+
+    source = nn.Sequential(
+        GroupLiquidLinear(64, 32, bias=True, group_size=64),
+        nn.Linear(32, 8),
+    )
+    archive = tmp_path / "architecture.qma"
+    save_qma_v2(archive, source)
+
+    wrong_group = nn.Sequential(
+        GroupLiquidLinear(64, 32, bias=True, group_size=32),
+        nn.Linear(32, 8),
+    )
+    plain_linear = nn.Sequential(
+        nn.Linear(64, 32, bias=True),
+        nn.Linear(32, 8),
+    )
+    for model in (wrong_group, plain_linear):
+        try:
+            load_qma_into_model(model, archive, strict=False)
+        except ValueError as exc:
+            assert "quantized layer names/group sizes" in str(exc)
+        else:
+            raise AssertionError("QMA6 archive was loaded into incompatible quantized architecture")
