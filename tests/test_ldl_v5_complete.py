@@ -2063,3 +2063,43 @@ def test_autoheal_rolls_back_nonfinite_post_optimizer_step_and_optimizer_state()
     assert len(optimizer.state) == 0
     for name, value in model.state_dict().items():
         assert torch.equal(value, before[name])
+
+
+
+def test_zero_advantage_grpo_batch_does_not_trigger_weight_decay():
+    from qmini_ldl_v5_complete import QMiniLDLv5, train_one_batch
+
+    torch.manual_seed(199)
+    model = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=0.01, weight_decay=0.5
+    )
+    ids = torch.randint(0, 24, (2, 4))
+    labels = torch.full_like(ids, -100)
+    registers = torch.zeros(2, 32, dtype=torch.float64)
+    valid = torch.zeros(2, 32, dtype=torch.bool)
+    registers[:, 0], registers[:, 1] = 3.0, 4.0
+    valid[:, 0] = valid[:, 1] = True
+    with torch.no_grad():
+        old_log_prob = model(
+            ids, run_alu=True, alu_registers=registers, alu_valid=valid,
+            alu_command=(2, 0, 1, 2),
+        )["alu"]["log_prob"]
+    before = {name: value.detach().clone() for name, value in model.state_dict().items()}
+    result = train_one_batch(
+        model, optimizer, ids, labels,
+        forward_kwargs={
+            "run_alu": True,
+            "alu_registers": registers,
+            "alu_valid": valid,
+            "alu_command": (2, 0, 1, 2),
+            "alu_rewards": torch.tensor([1.0, 1.0]),
+            "alu_old_log_prob": old_log_prob,
+        },
+    )
+    assert result["updated"] is False
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before[name])
