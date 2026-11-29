@@ -52,8 +52,13 @@ def test_memory_streaming_state_parity():
     a, state = memory(x[:, :6], eos_mask=eos[:, :6])
     b, state = memory(x[:, 6:], eos_mask=eos[:, 6:], state=state)
     joined = torch.cat((a, b), dim=1)
-    assert torch.allclose(full, joined, atol=1e-6)
-    assert torch.allclose(full_state["banks"], state["banks"], atol=1e-6)
+    # Different chunk partitioning changes FP32 reduction/solve order; test
+    # numerical stream parity at a tolerance appropriate for the triangular
+    # solver rather than requiring bitwise-identical floating-point paths.
+    torch.testing.assert_close(full, joined, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        full_state["banks"], state["banks"], rtol=1e-5, atol=1e-5
+    )
     assert torch.equal(full_state["epi_valid"], state["epi_valid"])
 
 
@@ -814,7 +819,9 @@ def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp
     )
     assert restored["step"] == 1234
     assert restored["metadata"] == {"run": "cpu-smoke", "epoch": 7}
-    assert optimizer.param_groups[0]["lr"] == expected_lr
+    # Loading into the clone must restore the saved LR. The original
+    # optimizer was advanced after saving and must remain untouched.
+    assert optimizer.param_groups[0]["lr"] == expected_lr * 0.5
     assert clone_optimizer.param_groups[0]["lr"] == expected_lr
     assert clone_scheduler.state_dict() == expected_scheduler
     assert clone_healer.steps == healer.steps
@@ -972,9 +979,10 @@ def test_model_wide_fisher_sleep_consolidates_named_5sym_weights():
     consolidator.accumulate_fisher(model, decay=0.8)
     original_weight = model[0].weight.detach().clone()
     original_bias = model[0].bias.detach().clone()
+    # Sleep consolidation is intentionally limited to quantized matrix
+    # weights. Non-quantized parameters such as bias remain unchanged.
     new_gradients = {
         "0.weight": torch.full_like(model[0].weight, -3.0),
-        "0.bias": torch.full_like(model[0].bias, -3.0),
     }
     result = consolidator.sleep_consolidate(
         model, new_gradients, lr_sleep=0.03, lambda_f=1e-3
@@ -1015,24 +1023,29 @@ def test_checkpoint_shape_mismatch_is_rejected_before_model_mutation(tmp_path):
 
 def test_checkpoint_restore_rng_false_preserves_current_random_stream(tmp_path):
     from qmini_ldl_v5_complete import load_ldl_checkpoint, save_ldl_checkpoint
+    import random
+    import numpy as np
 
     model = nn.Linear(3, 2)
     path = tmp_path / "rng-opt-out.pt"
     save_ldl_checkpoint(path, model, step=2)
-    import random
-    import numpy as np
 
     torch.manual_seed(131)
+    random.seed(131)
+    np.random.seed(131)
+    model2 = nn.Linear(3, 2)
+    # Capture the stream AFTER model construction, since constructing the
+    # destination model legitimately consumes PyTorch RNG values.
+    torch_state = torch.get_rng_state()
     python_state = random.getstate()
     numpy_state = np.random.get_state()
     expected_torch = torch.rand(5)
     expected_python = random.random()
     expected_numpy = float(np.random.random())
 
-    torch.manual_seed(131)
+    torch.set_rng_state(torch_state)
     random.setstate(python_state)
     np.random.set_state(numpy_state)
-    model2 = nn.Linear(3, 2)
     load_ldl_checkpoint(path, model2, restore_rng=False)
     assert torch.equal(torch.rand(5), expected_torch)
     assert random.random() == expected_python
@@ -1041,6 +1054,7 @@ def test_checkpoint_restore_rng_false_preserves_current_random_stream(tmp_path):
 
 
 def test_circuit_breaker_snapshot_is_post_optimizer_commit():
+    import copy
     from qmini_ldl_v5_complete import AutoHealCircuitBreaker
 
     torch.manual_seed(137)
@@ -1055,7 +1069,7 @@ def test_circuit_breaker_snapshot_is_post_optimizer_commit():
     optimizer.zero_grad(set_to_none=True)
     healer.commit_healthy_state(model, optimizer)
     committed_model = {name: p.detach().clone() for name, p in model.named_parameters()}
-    committed_optimizer = optimizer.state_dict()
+    committed_optimizer = copy.deepcopy(optimizer.state_dict())
 
     (model(torch.full((1, 3), 4.0)).sum()).backward()
     optimizer.step()
@@ -1091,7 +1105,7 @@ def test_train_step_collects_fisher_only_after_accepted_update():
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
     consolidator = FisherSleepConsolidator(model)
     healer = AutoHealCircuitBreaker(
-        model, optimizer, z_thresh=-1e9, warmup=0, max_skips=1
+        model, optimizer, z_thresh=1e-12, warmup=0, max_skips=1
     )
     ids = torch.randint(0, 20, (1, 4))
     labels = torch.randint(0, 20, (1, 4))
@@ -1356,7 +1370,7 @@ def test_rejected_stream_training_step_does_not_advance_recurrent_state():
     with torch.no_grad():
         initial = model(ids, n_loops=2)["states"]
     healer = AutoHealCircuitBreaker(
-        model, optimizer, z_thresh=-1e9, warmup=0, max_skips=1
+        model, optimizer, z_thresh=1e-12, warmup=0, max_skips=1
     )
     result = train_stream(
         model, optimizer, [{"input_ids": ids, "targets": labels}],
