@@ -870,7 +870,10 @@ class PortHamiltonianField(nn.Module):
     """Low-rank skew flow plus positive dissipation; midpoint-style update."""
     def __init__(self, d_model, rank=16, step=0.2):
         super().__init__()
-        self.step = step
+        rank = _positive_int(rank, "rank")
+        if not math.isfinite(float(step)) or step <= 0:
+            raise ValueError("Port-Hamiltonian step must be finite and positive.")
+        self.step = float(step)
         self.u = nn.Parameter(torch.randn(d_model, rank) / math.sqrt(d_model * rank))
         self.v = nn.Parameter(torch.randn(d_model, rank) / math.sqrt(d_model * rank))
         self.r = nn.Parameter(torch.randn(d_model, rank) / math.sqrt(d_model * rank))
@@ -1249,8 +1252,8 @@ class QMiniLDLv5(nn.Module):
             eos_mask = torch.as_tensor(eos_mask, device=input_ids.device, dtype=torch.bool)
             if eos_mask.shape != input_ids.shape:
                 raise ValueError("eos_mask must have the same [batch, sequence] shape as input_ids.")
-        if n_loops is not None and int(n_loops) < 1:
-            raise ValueError("n_loops must be positive or None.")
+        if n_loops is not None:
+            n_loops = _positive_int(n_loops, "n_loops")
         if not math.isfinite(float(halt_threshold)) or not 0.0 < halt_threshold <= 1.0:
             raise ValueError("halt_threshold must be finite and in (0, 1].")
         h = self.embedding(input_ids)
@@ -1567,6 +1570,8 @@ def train_one_batch(
     The circuit breaker must be constructed with the same model and optimizer;
     it checks gradients before optimizer.step() so its snapshots stay matched.
     """
+    if not math.isfinite(float(max_grad_norm)) or max_grad_norm <= 0:
+        raise ValueError("max_grad_norm must be finite and positive.")
     extra = dict(forward_kwargs or {})
     reserved = {"input_ids", "targets", "eos_mask", "n_loops"}
     conflict = reserved.intersection(extra)
@@ -1636,12 +1641,14 @@ def train_stream(
     Batches may be (input_ids, targets), (input_ids, targets, eos_mask), or a
     mapping with input_ids/targets and optional eos_mask/forward_kwargs keys.
     """
-    if start_step < 0:
-        raise ValueError("start_step must be non-negative.")
-    if max_steps is not None and max_steps < 1:
-        raise ValueError("max_steps must be positive or None.")
-    if checkpoint_every < 0:
-        raise ValueError("checkpoint_every must be non-negative.")
+    if isinstance(start_step, bool) or not isinstance(start_step, Integral) or start_step < 0:
+        raise ValueError("start_step must be a non-negative integer.")
+    if max_steps is not None:
+        max_steps = _positive_int(max_steps, "max_steps")
+    if isinstance(checkpoint_every, bool) or not isinstance(checkpoint_every, Integral) or checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be a non-negative integer.")
+    if not math.isfinite(float(max_grad_norm)) or max_grad_norm <= 0:
+        raise ValueError("max_grad_norm must be finite and positive.")
     step = int(start_step)
     successful_updates = 0
     processed = 0
@@ -1721,6 +1728,18 @@ class Muon5Sym(torch.optim.Optimizer):
     """Muon-style orthogonal update with relative trust region; AdamW for vectors."""
     def __init__(self, params, lr=3e-3, momentum=0.95, weight_decay=0.01,
                  max_rel_step=0.05, betas=(0.9, 0.95), eps=1e-8):
+        if not math.isfinite(float(lr)) or lr < 0:
+            raise ValueError("lr must be finite and non-negative.")
+        if not math.isfinite(float(momentum)) or not 0.0 <= momentum < 1.0:
+            raise ValueError("momentum must be finite and in [0, 1).")
+        if not math.isfinite(float(weight_decay)) or weight_decay < 0:
+            raise ValueError("weight_decay must be finite and non-negative.")
+        if not math.isfinite(float(max_rel_step)) or max_rel_step <= 0:
+            raise ValueError("max_rel_step must be finite and positive.")
+        if len(betas) != 2 or any(not math.isfinite(float(v)) or not 0.0 <= v < 1.0 for v in betas):
+            raise ValueError("betas must be two finite values in [0, 1).")
+        if not math.isfinite(float(eps)) or eps <= 0:
+            raise ValueError("eps must be finite and positive.")
         super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay,
                                       max_rel_step=max_rel_step, betas=betas, eps=eps))
 
