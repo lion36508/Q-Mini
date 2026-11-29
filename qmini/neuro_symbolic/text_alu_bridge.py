@@ -172,6 +172,90 @@ def _literal_kind(normalized: str) -> str:
     return "integer"
 
 
+class ExactRegisterFile:
+    """A fixed-size R0..R31 exact-value scratchpad."""
+
+    def __init__(self, capacity: int = MAX_REGISTER_COUNT) -> None:
+        if isinstance(capacity, bool) or not isinstance(capacity, int):
+            raise TypeError("capacity must be an integer.")
+        if not 1 <= capacity <= MAX_REGISTER_COUNT:
+            raise ValueError(f"capacity must be between 1 and {MAX_REGISTER_COUNT}.")
+        self.capacity = capacity
+        self._values: list[ExactValue | None] = [None] * capacity
+
+    @classmethod
+    def from_prompt(
+        cls,
+        prompt: str,
+        bridge: "TextALUNumberBridge | None" = None,
+    ) -> "ExactRegisterFile":
+        parser = bridge or TextALUNumberBridge()
+        bound = parser.bind(prompt)
+        registers = cls(capacity=parser.max_registers)
+        for item in bound.numbers:
+            registers.write(item.register, item.value)
+        return registers
+
+    def _index(self, register: str) -> int:
+        if not isinstance(register, str):
+            raise TypeError("Register name must be a string such as 'R0'.")
+        match = re.fullmatch(r"R(0|[1-9][0-9]*)", register.strip().upper())
+        if match is None:
+            raise KeyError(f"Invalid register name {register!r}; expected R0..R{self.capacity - 1}.")
+        index = int(match.group(1))
+        if index >= self.capacity:
+            raise KeyError(f"Register {register!r} is outside R0..R{self.capacity - 1}.")
+        return index
+
+    def read(self, register: str) -> ExactValue:
+        index = self._index(register)
+        value = self._values[index]
+        if value is None:
+            raise KeyError(f"Register R{index} is empty.")
+        return value
+
+    def write(self, register: str, value: int | Decimal | Fraction | bool) -> None:
+        index = self._index(register)
+        if isinstance(value, bool):
+            stored: ExactValue = value
+        elif isinstance(value, int):
+            stored = Fraction(value, 1)
+        elif isinstance(value, Decimal):
+            if not value.is_finite():
+                raise ALUError("Cannot store a non-finite Decimal.")
+            stored = Fraction(value)
+        elif isinstance(value, Fraction):
+            stored = value
+        else:
+            raise TypeError("Register values must be int, Decimal, Fraction or bool.")
+        self._values[index] = stored
+
+    def execute(
+        self,
+        alu: "ExactALU",
+        operation: ALUOperation | str,
+        src1: str,
+        src2: str | None = None,
+        dst: str | None = None,
+    ) -> ALUResult:
+        left = self.read(src1)
+        right = self.read(src2) if src2 is not None else None
+        if isinstance(left, bool) or isinstance(right, bool):
+            raise ALUError("Boolean comparison results cannot be used as numeric operands.")
+        result = alu.execute(operation, left, right)
+        if dst is not None:
+            self.write(dst, result.value)
+        return result
+
+    def as_dict(self, *, include_empty: bool = False) -> dict[str, str | None]:
+        result: dict[str, str | None] = {}
+        for index, value in enumerate(self._values):
+            if value is None and not include_empty:
+                continue
+            result[f"R{index}"] = None if value is None else format_exact_value(value)
+        return result
+
+
 class TextALUNumberBridge:
     """Extract numeric text and bind exact values to a bounded register file.
 
@@ -254,6 +338,9 @@ class TextALUNumberBridge:
             numbers=numbers,
             registers=registers,
         )
+
+    def bind_register_file(self, prompt: str) -> ExactRegisterFile:
+        return ExactRegisterFile.from_prompt(prompt, bridge=self)
 
 
 def _as_fraction(value: int | Decimal | Fraction) -> Fraction:
@@ -433,6 +520,7 @@ __all__ = [
     "ALUResult",
     "BoundNumberPrompt",
     "ExactALU",
+    "ExactRegisterFile",
     "NumberParseError",
     "ParsedNumber",
     "RegisterCapacityError",
