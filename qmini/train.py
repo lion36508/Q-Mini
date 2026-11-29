@@ -1083,10 +1083,22 @@ def train_model(
                     "This checkpoint has no dataset/training fingerprint. "
                     "Use --allow-legacy-resume only after personally verifying its source data."
                 )
+            if not allow_numerical_policy_migration:
+                raise ValueError(
+                    "Legacy checkpoint has no saved numerical policy. "
+                    "Use --allow-numerical-policy-migration only after manually "
+                    "verifying the source device/precision or accepting a fresh scaler state."
+                )
             warnings.warn(
                 "Legacy checkpoint accepted without dataset and optimizer-contract verification.",
                 RuntimeWarning,
             )
+            contract["numerical_policy_migrations"] = [{
+                "step": int(state.get("step", 0)),
+                "from": None,
+                "to": numerical_policy,
+                "reason": "legacy checkpoint did not record a numerical policy",
+            }]
         elif not isinstance(saved_contract, dict):
             raise ValueError("Checkpoint resume contract is malformed; refusing an unsafe resume.")
         else:
