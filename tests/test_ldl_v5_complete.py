@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from qmini_ldl_v5_complete import (
     AutoHealCircuitBreaker,
+    FastTwoPassPCGradShield,
     LosslessMTPSpeculativeDecoder,
     QMiniLDLv5,
     ZAME6Memory,
@@ -588,7 +589,7 @@ def test_train_one_batch_accepts_alu_grpo_objective_kwargs():
     before = model.alu_fuse.weight.detach().clone()
     result = train_one_batch(
         model, optimizer, ids, labels,
-        shield=FastTwoPassGradShieldForTest(),
+        shield=FastTwoPassPCGradShield(max_aux_ratio=0.35),
         forward_kwargs={
             "run_alu": True,
             "alu_registers": registers,
@@ -603,6 +604,38 @@ def test_train_one_batch_accepts_alu_grpo_objective_kwargs():
     assert not torch.equal(before, model.alu_fuse.weight.detach())
 
 
-def FastTwoPassGradShieldForTest():
-    from qmini_ldl_v5_complete import FastTwoPassPCGradShield
-    return FastTwoPassPCGradShield(max_aux_ratio=0.35)
+
+def test_muon_uses_nondefault_5sym_group_size():
+    from qmini_ldl_v5_complete import GroupLiquidLinear, Muon5Sym, quantize_5sym_group64
+
+    torch.manual_seed(103)
+    layer = GroupLiquidLinear(96, 32, bias=False, group_size=32)
+    before = layer.weight.detach().clone()
+    _, _, scales = quantize_5sym_group64(before, group_size=32)
+    optimizer = Muon5Sym([layer.weight], lr=0.4, weight_decay=0.2)
+    layer.weight.grad = torch.randn_like(layer.weight) * 50.0
+    optimizer.step()
+    bound = scales.expand(-1, -1, 32).reshape_as(before) * 0.24
+    assert torch.isfinite(layer.weight).all()
+    assert torch.all((layer.weight.detach() - before).abs() <= bound + 1e-6)
+
+
+def test_train_one_batch_rejects_reserved_forward_kwargs():
+    from qmini_ldl_v5_complete import QMiniLDLv5, train_one_batch
+
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ids = torch.randint(0, 16, (1, 3))
+    labels = torch.randint(0, 16, (1, 3))
+    try:
+        train_one_batch(
+            model, optimizer, ids, labels,
+            forward_kwargs={"targets": labels},
+        )
+    except ValueError as exc:
+        assert "cannot override core arguments" in str(exc)
+    else:
+        raise AssertionError("reserved forward argument was accepted")
