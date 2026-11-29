@@ -1752,7 +1752,7 @@ def train_one_batch(
     should_step = finite
     if healer is not None:
         should_step = healer.check_and_heal(
-            model, optimizer, float(output["ce_loss"].detach()), float(grad_norm.detach())
+            model, optimizer, float(output["loss"].detach()), float(grad_norm.detach())
         )
     if should_step:
         if consolidator is not None:
@@ -1873,6 +1873,9 @@ def train_stream(
                 successful_updates += 1
                 if scheduler is not None:
                     scheduler.step()
+                if healer is not None:
+                    # Keep rollback snapshots synchronized with scheduler-updated LR.
+                    healer.commit_healthy_state(model, optimizer)
             last_metrics = metrics
             if checkpoint_path is not None and checkpoint_every and step % checkpoint_every == 0:
                 _save()
