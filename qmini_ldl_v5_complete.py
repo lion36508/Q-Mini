@@ -662,12 +662,12 @@ class ZAME6Memory(nn.Module):
 
 
 class CausalSinkhornRouter(nn.Module):
-    """Online causal Sinkhorn router with lagged expert-load feedback.
+    """Online causal Sinkhorn router with per-stream lagged-EMA load feedback.
 
-    At timestep t, balancing uses only p(x_t) and a load EMA accumulated through
-    t-1. No reduction over future sequence positions is used. Finite Sinkhorn
-    iterations are approximate, and hard top-k truncation can still produce
-    residual imbalance.
+    At timestep t, balancing uses only p(x_t) and load history accumulated
+    through t-1 for the same batch row. No future sequence positions are
+    reduced over. EOS resets that row's load history before processing it.
+    Finite Sinkhorn iterations and hard top-k truncation are approximate.
     """
     def __init__(
         self, d_model, n_experts=4, top_k=2, tau=0.35,
@@ -684,38 +684,44 @@ class CausalSinkhornRouter(nn.Module):
         self.register_buffer("expert_bias", torch.zeros(n_experts))
         self.register_buffer("ema_load", torch.full((n_experts,), 1.0 / n_experts))
 
-    def forward(self, x, initial_load=None, return_state=False):
+    def forward(self, x, initial_load=None, return_state=False, eos_mask=None):
         if x.ndim != 3:
             raise ValueError("CausalSinkhornRouter expects [batch, time, d_model].")
         batch, steps, _ = x.shape
+        if eos_mask is not None and eos_mask.shape != (batch, steps):
+            raise ValueError("eos_mask must have shape [batch, time].")
+        base_load = self.ema_load.detach().float().view(1, -1).expand(batch, -1)
+        if initial_load is None:
+            running = base_load.clone()
+        else:
+            running = initial_load.detach().float().clone()
+            if running.shape == (self.n_experts,):
+                running = running.view(1, -1).expand(batch, -1).clone()
+            if running.shape != (batch, self.n_experts):
+                raise ValueError("initial_load must have shape [batch, n_experts].")
         logits = self.proj(x).float()
         p0 = torch.softmax(logits / self.tau, dim=-1)
-        running = (
-            self.ema_load.detach().float().clone()
-            if initial_load is None else initial_load.detach().float().clone()
-        )
-        if running.shape != (self.n_experts,):
-            raise ValueError("initial_load must have shape [n_experts].")
         balanced_steps = []
 
         for t in range(steps):
-            # Each row is one token in the current batch. Row normalization and
-            # column-load corrections are applied only to the current timestep.
+            if eos_mask is not None:
+                reset = eos_mask[:, t].bool().unsqueeze(-1)
+                running = torch.where(reset, base_load, running)
             q_t = p0[:, t, :]
             for _ in range(self.sinkhorn_iters):
                 q_t = q_t / q_t.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-                current_load = q_t.detach().mean(dim=0)
+                current_load = q_t.detach()
                 observed = self.rho * running + (1.0 - self.rho) * current_load
                 column_scale = (
                     (1.0 / self.n_experts) / observed.clamp_min(1e-8)
                 ).sqrt().clamp(0.1, 10.0)
-                q_t = q_t * column_scale.unsqueeze(0)
+                q_t = q_t * column_scale
             q_t = q_t / q_t.sum(dim=-1, keepdim=True).clamp_min(1e-8)
             balanced_steps.append(q_t)
-            # This load is available to t+1, never retroactively to earlier tokens.
+            # The current load becomes available only to this row's next token.
             running = (
                 self.rho * running
-                + (1.0 - self.rho) * q_t.detach().mean(dim=0)
+                + (1.0 - self.rho) * q_t.detach()
             )
 
         q = (
@@ -726,18 +732,13 @@ class CausalSinkhornRouter(nn.Module):
         indices = selection_scores.topk(self.top_k, dim=-1).indices
         selected = q.gather(-1, indices)
         weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-
-        # Do not mutate module-level load from this per-loop call. A full model
-        # forward may invoke the router several times over the same sequence;
-        # committing here would let later thought-loops observe future-token
-        # aggregates from earlier loops.
         if return_state:
             return indices, weights.to(x.dtype), running.detach()
         return indices, weights.to(x.dtype)
 
     @torch.no_grad()
     def update_sequence_load(self, indices):
-        """Commit load statistics once after the complete logical chunk/sequence."""
+        """Commit hard expert counts once after the complete logical sequence."""
         if indices.numel() == 0:
             return
         counts = torch.bincount(indices.reshape(-1), minlength=self.n_experts).float()
@@ -1250,7 +1251,8 @@ class QMiniLDLv5(nn.Module):
                 else None
             )
             route_idx, route_weight, router_load_state = self.router(
-                ffn_input, initial_load=initial_router_load, return_state=True
+                ffn_input, initial_load=initial_router_load,
+                return_state=True, eos_mask=eos_mask,
             )
             next_router_loads.append(router_load_state)
             route_assignments.append(route_idx.detach())
