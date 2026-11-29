@@ -349,3 +349,18 @@ def test_bayesian_lens_composition_export_and_zero_mass_semantics():
     posterior = lens.update(1)
     expected = torch.tensor([0.08, 0.54], dtype=torch.float64) / 0.62
     assert torch.allclose(posterior, expected)
+
+
+def test_hodge_accepts_empty_cochain_space_with_vacuous_metric():
+    empty = torch.empty((0, 2), dtype=torch.float64)
+    laplacian = hodge_laplacian(empty, None)
+    assert laplacian.shape == (0, 0)
+
+
+def test_safety_projection_rejects_zero_dimensional_action_space():
+    with pytest.raises(TypeError, match="non-empty"):
+        project_onto_polyhedron(
+            torch.empty(0, dtype=torch.float64),
+            torch.empty((1, 0), dtype=torch.float64),
+            torch.tensor([0.0], dtype=torch.float64),
+        )
