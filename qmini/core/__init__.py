@@ -17,13 +17,14 @@ from .silent_loop import (
     SilentThinkingEngine,
     compute_lyapunov_ftle,
 )
-from .qmini_ldl import QMiniLDL, QMiniLDLBlock, QMiniLDLConfig
+from .qmini_ldl import MemoryBlockProtocol, QMiniLDL, QMiniLDLBlock, QMiniLDLConfig
 
 __all__ = [
     "EventSparseReLU2FFN",
     "GlobalWorkspaceBridge",
     "LoopLoRAGuard",
     "ManifoldHyperConnections",
+    "MemoryBlockProtocol",
     "PortHamiltonianField",
     "QMiniLDL",
     "QMiniLDLBlock",
