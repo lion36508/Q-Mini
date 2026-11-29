@@ -108,21 +108,11 @@ class SinkhornSharedRoutedMoE(nn.Module):
 
     @staticmethod
     def _sinkhorn(logits: torch.Tensor, temperature: float, iterations: int = 12) -> torch.Tensor:
-        """Approximate balanced transport with FP32 alternating row/column scaling."""
-        z = logits.float()
-        n_tokens, n_experts = z.shape
-        if n_tokens == 0:
-            return z
-        matrix = torch.exp((z - z.amax(dim=-1, keepdim=True)) / temperature).clamp_min(1e-20)
-        target_column_mass = float(n_tokens) / float(n_experts)
-        for _ in range(iterations):
-            matrix = matrix / matrix.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-            matrix = matrix * (
-                target_column_mass
-                / matrix.sum(dim=0, keepdim=True).clamp_min(1e-12)
-            )
-        # Row-normalize for valid per-token gates after the finite transport solve.
-        return matrix / matrix.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        """Compatibility helper: token-local softmax, never sequence-global transport."""
+        del iterations
+        if logits.ndim != 2 or temperature <= 0:
+            raise ValueError("routing logits must be [N,E] and temperature positive.")
+        return torch.softmax(logits.float() / float(temperature), dim=-1)
 
     @torch.no_grad()
     def update_load_bias(self, expert_load: torch.Tensor) -> None:
