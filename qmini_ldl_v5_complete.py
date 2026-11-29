@@ -1165,9 +1165,16 @@ def ponder_exit_distribution(lambdas, prior_lambda=0.25):
     """PonderNet exit distribution and KL are accumulated entirely in FP32."""
     if not math.isfinite(float(prior_lambda)) or not 0.0 < prior_lambda < 1.0:
         raise ValueError("prior_lambda must be finite and in (0, 1).")
-    lam = lambdas.float().clamp(1e-6, 1.0 - 1e-6)
-    if lam.ndim < 1 or lam.shape[0] < 1:
+    if lambdas.ndim < 1 or lambdas.shape[0] < 1:
         raise ValueError("At least one pondering step is required.")
+    raw_lam = lambdas.float()
+    if (
+        not torch.isfinite(raw_lam).all()
+        or torch.any(raw_lam < 0.0)
+        or torch.any(raw_lam > 1.0)
+    ):
+        raise ValueError("PonderNet halting probabilities must be finite and in [0, 1].")
+    lam = raw_lam.clamp(1e-6, 1.0 - 1e-6)
     log_rem = torch.zeros_like(lam[0])
     p = []
     for i in range(lam.shape[0]):
