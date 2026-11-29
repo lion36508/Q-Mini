@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 
@@ -252,3 +253,124 @@ def test_full_qmini_ldl_presets_forward_backward_and_plugin() -> None:
     assert torch.isfinite(plugin_output["loss"])
     plugin_output["loss"].backward()
     _assert_finite_gradients(plugin)
+
+
+def _small_ldl_config(**overrides):
+    values = dict(
+        vocab_size=64,
+        d_model=32,
+        n_heads=4,
+        n_streams=4,
+        l_prelude=1,
+        l_core=2,
+        l_coda=1,
+        d_shared=48,
+        d_expert=32,
+        n_routed=0,
+        top_k=1,
+        max_loops=4,
+        mtp_depth=1,
+        ffn_sparsity=0.5,
+        tbptt_k=2,
+        dropout=0.0,
+    )
+    values.update(overrides)
+    return QMiniLDLConfig(**values)
+
+
+def test_ldl_future_tokens_cannot_change_prefix_with_routed_moe() -> None:
+    torch.manual_seed(101)
+    cfg = _small_ldl_config(n_routed=4, top_k=2)
+    model = QMiniLDL(cfg).eval()
+    tokens = torch.randint(0, cfg.vocab_size, (2, 12))
+    changed = tokens.clone()
+    changed[:, 6:] = torch.randint(0, cfg.vocab_size, changed[:, 6:].shape)
+    with torch.inference_mode():
+        original = model(tokens, n_loops=4)["logits"]
+        perturbed = model(changed, n_loops=4)["logits"]
+    torch.testing.assert_close(
+        original[:, :6], perturbed[:, :6], atol=2e-5, rtol=2e-5
+    )
+
+
+def test_ldl_streaming_state_matches_full_sequence_inference() -> None:
+    torch.manual_seed(103)
+    cfg = _small_ldl_config()
+    model = QMiniLDL(cfg).eval()
+    tokens = torch.randint(0, cfg.vocab_size, (2, 10))
+    with torch.inference_mode():
+        full = model(tokens, n_loops=3)["logits"]
+        first = model(tokens[:, :4], n_loops=3)
+        second = model(tokens[:, 4:], states=first["states"], n_loops=3)
+    streamed = torch.cat((first["logits"], second["logits"]), dim=1)
+    torch.testing.assert_close(streamed, full, atol=3e-5, rtol=3e-5)
+    assert len(first["states"]) == cfg.l_core
+    assert len(second["states"]) == cfg.l_core
+    for state in second["states"]:
+        assert isinstance(state, torch.Tensor)
+        assert torch.isfinite(state).all()
+
+
+def test_ldl_all_ignored_targets_and_int32_targets_are_safe() -> None:
+    torch.manual_seed(107)
+    cfg = _small_ldl_config()
+    model = QMiniLDL(cfg).train()
+    tokens = torch.randint(0, cfg.vocab_size, (2, 8))
+    ignored = torch.full(tokens.shape, -100, dtype=torch.int32)
+    output = model(tokens, targets=ignored, n_loops=2)
+    assert torch.isfinite(output["loss"])
+    assert torch.isfinite(output["ce_loss"])
+    assert float(output["ce_loss"]) == 0.0
+    assert torch.isfinite(output["mtp_loss"])
+    assert float(output["mtp_loss"]) == 0.0
+
+
+def test_ldl_rejects_bad_targets_and_misaligned_memory_states() -> None:
+    cfg = _small_ldl_config()
+    model = QMiniLDL(cfg)
+    tokens = torch.randint(0, cfg.vocab_size, (1, 5))
+    with pytest.raises(ValueError, match="targets contains"):
+        model(tokens, targets=torch.full_like(tokens, cfg.vocab_size))
+    with pytest.raises(TypeError, match="torch.int32 or torch.int64"):
+        model(tokens, targets=torch.zeros_like(tokens, dtype=torch.float32))
+    with pytest.raises(ValueError, match="exactly"):
+        model(tokens, states=[])
+
+
+def test_routed_moe_is_token_causal_and_load_bias_uses_fraction_target() -> None:
+    torch.manual_seed(109)
+    moe = SinkhornSharedRoutedMoE(
+        d_model=32, d_shared=48, d_expert=32,
+        n_routed=4, top_k=2, sparsity=0.5, bias_lr=0.1,
+    ).eval()
+    x = torch.randn(2, 10, 32)
+    changed = x.clone()
+    changed[:, 6:] = torch.randn_like(changed[:, 6:]) * 10.0
+    with torch.inference_mode():
+        original = moe(x)
+        perturbed = moe(changed)
+    torch.testing.assert_close(
+        original[:, :6], perturbed[:, :6], atol=0.0, rtol=0.0
+    )
+
+    moe.update_load_bias(torch.full((4,), 0.25))
+    torch.testing.assert_close(moe.expert_bias, torch.zeros(4))
+    moe.update_load_bias(torch.tensor([0.40, 0.20, 0.20, 0.20]))
+    torch.testing.assert_close(
+        moe.expert_bias,
+        torch.tensor([-0.1, 0.1, 0.1, 0.1]),
+        atol=1e-6,
+        rtol=0.0,
+    )
+
+
+def test_ldl_copy_gate_rejects_non_probability_rows() -> None:
+    class BadCopyGate(nn.Module):
+        def forward(self, hidden, logits):
+            return torch.full_like(logits, -1.0), torch.ones(logits.shape[:-1])
+
+    cfg = _small_ldl_config()
+    model = QMiniLDL(cfg, copy_gate_module=BadCopyGate()).eval()
+    tokens = torch.randint(0, cfg.vocab_size, (1, 4))
+    with torch.inference_mode(), pytest.raises(ValueError, match="finite, non-negative"):
+        model(tokens, n_loops=2)
