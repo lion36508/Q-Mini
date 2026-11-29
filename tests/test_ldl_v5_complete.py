@@ -1070,3 +1070,54 @@ def test_train_step_collects_fisher_only_after_accepted_update():
     )
     assert accepted["updated"] is True
     assert any(torch.count_nonzero(value) > 0 for value in consolidator.fisher.values())
+
+
+
+def test_model_rejects_invalid_configuration_and_sequence_shapes():
+    for kwargs in (
+        {"vocab_size": 1, "d_model": 16, "d_hidden": 32},
+        {"vocab_size": 16, "d_model": 15, "d_hidden": 32},
+        {"vocab_size": 16, "d_model": 16, "d_hidden": 0},
+        {"vocab_size": 16, "d_model": 16, "d_hidden": 32, "max_loops": 0},
+    ):
+        try:
+            QMiniLDLv5(**kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid model configuration was accepted")
+
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    ids = torch.randint(0, 16, (2, 4))
+    for call in (
+        lambda: model(ids, targets=torch.zeros(2, 3, dtype=torch.long)),
+        lambda: model(ids, eos_mask=torch.zeros(2, 3, dtype=torch.bool)),
+        lambda: model(ids, n_loops=0),
+    ):
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid sequence shape or loop count was accepted")
+
+
+def test_mtp_decoder_rejects_nonfinite_or_nonpositive_temperature():
+    from qmini_ldl_v5_complete import LosslessMTPSpeculativeDecoder
+
+    decoder = LosslessMTPSpeculativeDecoder()
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    ).eval()
+    token = torch.tensor([[2]])
+    for temperature in (0.0, -1.0, float("nan"), float("inf")):
+        try:
+            decoder.step(model, token, temperature=temperature)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid decoding temperature was accepted")
