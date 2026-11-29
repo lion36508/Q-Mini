@@ -45,6 +45,186 @@ def wasserstein2_diagonal_gaussian_squared(
     return mean_delta.square().sum(dim=-1) + std_delta.square().sum(dim=-1)
 
 
+class CellularSheafComplex(nn.Module):
+    """A finite cellular sheaf on a graph (a one-dimensional CW complex).
+
+    Each vertex has a d_v-dimensional stalk and each edge a d_e-dimensional
+    stalk. The two learned restriction maps on edge e are rho_tail[e] and
+    rho_head[e]. The coboundary is
+
+        (delta_0 x)_e = rho_head[e] x_head - rho_tail[e] x_tail.
+
+    The 0-Laplacian is L_0 = delta_0^T delta_0, hence symmetric positive
+    semidefinite. Its kernel is H^0(X,F), the space of globally compatible
+    vertex sections. This graph implementation does not include 2-cells or
+    compute H^1; filtration summaries report H^0 kernel dimensions only.
+    """
+    def __init__(
+        self,
+        n_vertices: int,
+        edge_index: torch.Tensor,
+        vertex_dim: int,
+        edge_dim: Optional[int] = None,
+        edge_filtration: Optional[torch.Tensor] = None,
+        eps: float = 1e-7,
+    ) -> None:
+        super().__init__()
+        for name, value in (
+            ("n_vertices", n_vertices), ("vertex_dim", vertex_dim)
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer.")
+        edge_dim = vertex_dim if edge_dim is None else edge_dim
+        if isinstance(edge_dim, bool) or not isinstance(edge_dim, int) or edge_dim < 1:
+            raise ValueError("edge_dim must be a positive integer.")
+        if not torch.is_tensor(edge_index) or edge_index.dtype not in (torch.int32, torch.int64):
+            raise TypeError("edge_index must be an integer tensor with shape [2, n_edges].")
+        if edge_index.ndim != 2 or edge_index.shape[0] != 2:
+            raise ValueError("edge_index must have shape [2, n_edges].")
+        if edge_index.numel() and (
+            bool((edge_index < 0).any()) or bool((edge_index >= n_vertices).any())
+        ):
+            raise ValueError("edge_index contains a vertex outside the complex.")
+        if edge_index.numel() and bool((edge_index[0] == edge_index[1]).any()):
+            raise ValueError("Self-loop edges are not accepted by this reference complex.")
+        if not math.isfinite(float(eps)) or eps <= 0:
+            raise ValueError("eps must be finite and positive.")
+
+        edges = edge_index.long().clone()
+        n_edges = edges.shape[1]
+        if edge_filtration is None:
+            filtration = torch.ones(n_edges, dtype=torch.float32)
+        else:
+            filtration = torch.as_tensor(edge_filtration, dtype=torch.float32)
+        if filtration.shape != (n_edges,) or not bool(torch.isfinite(filtration).all()):
+            raise ValueError("edge_filtration must be a finite [n_edges] tensor.")
+        if bool((filtration < 0).any()):
+            raise ValueError("edge filtration values must be non-negative.")
+
+        self.n_vertices = n_vertices
+        self.vertex_dim = vertex_dim
+        self.edge_dim = edge_dim
+        self.eps = float(eps)
+        self.register_buffer("edge_index", edges)
+        self.register_buffer("edge_filtration", filtration)
+        self.tail_restriction = nn.Parameter(torch.empty(n_edges, edge_dim, vertex_dim))
+        self.head_restriction = nn.Parameter(torch.empty(n_edges, edge_dim, vertex_dim))
+        if n_edges:
+            for e in range(n_edges):
+                nn.init.orthogonal_(self.tail_restriction[e])
+                nn.init.orthogonal_(self.head_restriction[e])
+
+    def coboundary_matrix(
+        self,
+        filtration_level: float = float("inf"),
+    ) -> torch.Tensor:
+        if math.isnan(float(filtration_level)):
+            raise ValueError("filtration_level cannot be NaN.")
+        active = self.edge_filtration <= float(filtration_level)
+        selected_edges = self.edge_index[:, active]
+        selected_tail = self.tail_restriction[active].float()
+        selected_head = self.head_restriction[active].float()
+        count = selected_edges.shape[1]
+        matrix = torch.zeros(
+            count * self.edge_dim,
+            self.n_vertices * self.vertex_dim,
+            device=self.tail_restriction.device,
+            dtype=torch.float32,
+        )
+        if count == 0:
+            return matrix
+        row = torch.arange(
+            count * self.edge_dim, device=matrix.device
+        ).reshape(count, self.edge_dim)
+        features = torch.arange(self.vertex_dim, device=matrix.device)
+        tail_columns = (
+            selected_edges[0].unsqueeze(-1) * self.vertex_dim
+            + features.unsqueeze(0)
+        )
+        head_columns = (
+            selected_edges[1].unsqueeze(-1) * self.vertex_dim
+            + features.unsqueeze(0)
+        )
+        matrix[row.unsqueeze(-1), tail_columns.unsqueeze(1)] = -selected_tail
+        matrix[row.unsqueeze(-1), head_columns.unsqueeze(1)] = selected_head
+        return matrix
+
+    def forward(
+        self,
+        vertex_sections: torch.Tensor,
+        *,
+        filtration_level: float = float("inf"),
+        return_laplacian: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        if vertex_sections.ndim != 3 or vertex_sections.shape[1:] != (
+            self.n_vertices, self.vertex_dim
+        ):
+            raise ValueError(
+                "vertex_sections must have shape [batch, n_vertices, vertex_dim]."
+            )
+        _finite_tensor("vertex_sections", vertex_sections)
+        active = self.edge_filtration <= float(filtration_level)
+        selected_edges = self.edge_index[:, active]
+        if selected_edges.shape[1]:
+            tail = vertex_sections.index_select(1, selected_edges[0]).float()
+            head = vertex_sections.index_select(1, selected_edges[1]).float()
+            tail_restricted = torch.einsum(
+                "med,bmd->bme", self.tail_restriction[active].float(), tail
+            )
+            head_restricted = torch.einsum(
+                "med,bmd->bme", self.head_restriction[active].float(), head
+            )
+            coboundary = head_restricted - tail_restricted
+        else:
+            coboundary = torch.zeros(
+                vertex_sections.shape[0], 0, self.edge_dim,
+                device=vertex_sections.device, dtype=torch.float32,
+            )
+        energy = 0.5 * coboundary.square().sum(dim=(-2, -1))
+        result = {
+            "coboundary": coboundary.to(vertex_sections.dtype),
+            "energy": energy,
+            "consistent": energy <= self.eps,
+            "active_edges": active.sum(),
+        }
+        if return_laplacian:
+            delta = self.coboundary_matrix(filtration_level)
+            laplacian = delta.transpose(0, 1) @ delta
+            result["coboundary_matrix"] = delta
+            result["laplacian_0"] = laplacian
+        return result
+
+    @torch.no_grad()
+    def persistent_h0_profile(
+        self,
+        filtration_levels: torch.Tensor,
+        *,
+        rank_tolerance: float = 1e-6,
+    ) -> list[dict[str, float | int]]:
+        levels = torch.as_tensor(
+            filtration_levels, device=self.edge_filtration.device, dtype=torch.float32
+        )
+        if levels.ndim != 1 or not bool(torch.isfinite(levels).all()):
+            raise ValueError("filtration_levels must be a finite one-dimensional tensor.")
+        if not math.isfinite(float(rank_tolerance)) or rank_tolerance <= 0:
+            raise ValueError("rank_tolerance must be finite and positive.")
+        profile: list[dict[str, float | int]] = []
+        for level in levels.tolist():
+            delta = self.coboundary_matrix(float(level))
+            if delta.numel() == 0:
+                rank = 0
+            else:
+                singular_values = torch.linalg.svdvals(delta)
+                rank = int((singular_values > rank_tolerance).sum().item())
+            profile.append({
+                "level": float(level),
+                "active_edges": int((self.edge_filtration <= level).sum().item()),
+                "rank_delta0": rank,
+                "h0_dimension_estimate": self.n_vertices * self.vertex_dim - rank,
+            })
+        return profile
+
+
 class ProjectedMetriplecticCell(nn.Module):
     """Low-rank projected metriplectic-style dynamics for latent vectors.
 
@@ -542,6 +722,7 @@ class EventThresholdGate(nn.Module):
 
 
 __all__ = [
+    "CellularSheafComplex",
     "ControlBarrierSafetyFilter",
     "DiscreteActiveInferencePlanner",
     "EventThresholdGate",
