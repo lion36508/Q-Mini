@@ -924,3 +924,32 @@ def test_train_stream_carries_detached_recurrent_states_and_checkpoints_them(tmp
     )
     assert resumed["step"] == 3
     assert set(resumed["final_states"]) >= {"memory", "induction", "router_loads"}
+
+
+
+def test_model_wide_fisher_sleep_consolidates_named_5sym_weights():
+    from qmini_ldl_v5_complete import (
+        FisherSleepConsolidator,
+        GroupLiquidLinear,
+    )
+
+    torch.manual_seed(127)
+    model = nn.Sequential(GroupLiquidLinear(64, 32, group_size=32))
+    consolidator = FisherSleepConsolidator(model)
+    for parameter in model.parameters():
+        parameter.grad = torch.full_like(parameter, 0.02)
+    consolidator.accumulate_fisher(model, decay=0.8)
+    original_weight = model[0].weight.detach().clone()
+    original_bias = model[0].bias.detach().clone()
+    new_gradients = {
+        "0.weight": torch.full_like(model[0].weight, -3.0),
+        "0.bias": torch.full_like(model[0].bias, -3.0),
+    }
+    result = consolidator.sleep_consolidate(
+        model, new_gradients, lr_sleep=0.03, lambda_f=1e-3
+    )
+    assert result["visited_matrices"] == 1
+    assert result["committed_elements"] > 0
+    assert not torch.equal(original_weight, model[0].weight)
+    assert torch.equal(original_bias, model[0].bias)
+    assert torch.isfinite(model[0].weight).all()
