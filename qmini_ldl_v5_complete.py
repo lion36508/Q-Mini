@@ -699,6 +699,50 @@ class QMiniLDLv5(nn.Module):
         return out
 
 
+
+def train_one_batch(
+    model: QMiniLDLv5,
+    optimizer: torch.optim.Optimizer,
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    eos_mask: Optional[torch.Tensor] = None,
+    n_loops: Optional[int] = None,
+    shield: Optional[FastTwoPassPCGradShield] = None,
+    healer: Optional["AutoHealCircuitBreaker"] = None,
+    max_grad_norm: float = 1.0,
+):
+    """One explicit train step with CE-first PCGrad and optional auto-heal.
+
+    The circuit breaker must be constructed with the same model and optimizer.
+    It evaluates gradients before optimizer.step(), so its saved model/optimizer
+    snapshots remain a matched pair.
+    """
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    output = model(input_ids, targets=targets, eos_mask=eos_mask, n_loops=n_loops)
+    auxiliary = output["loss"] - output["ce_loss"]
+    if shield is None:
+        output["loss"].backward()
+    else:
+        shield.backward(list(model.parameters()), output["ce_loss"], auxiliary)
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+    finite = bool(torch.isfinite(grad_norm))
+    should_step = finite
+    if healer is not None:
+        should_step = healer.check_and_heal(
+            model, optimizer, float(output["ce_loss"].detach()), float(grad_norm.detach())
+        )
+    if should_step:
+        optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    return {
+        "loss": float(output["loss"].detach()),
+        "ce_loss": float(output["ce_loss"].detach()),
+        "grad_norm": float(grad_norm.detach()),
+        "updated": bool(should_step),
+    }
+
+
 class Muon5Sym(torch.optim.Optimizer):
     """Muon-style orthogonal update with relative trust region; AdamW for vectors."""
     def __init__(self, params, lr=3e-3, momentum=0.95, weight_decay=0.01,
