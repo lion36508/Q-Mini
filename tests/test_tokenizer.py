@@ -170,3 +170,90 @@ def test_tokenizer_iterator_can_resume_from_another_thread_with_jsonl_and_parque
 
     assert remainder
     assert len({first, *remainder}) == len([first, *remainder])
+
+
+@pytest.mark.parametrize("mutation", ["replace", "add", "delete"])
+def test_tokenizer_aborts_when_source_manifest_changes_after_provenance_capture(
+    tmp_path, monkeypatch, mutation
+):
+    import qmini.tokenizer as tokenizer_module
+
+    corpus_dir = tmp_path / "source"
+    corpus_dir.mkdir()
+    first = corpus_dir / "first.txt"
+    second = corpus_dir / "second.txt"
+    first.write_text(
+        "First independent corpus document with enough words for BPE training.",
+        encoding="utf-8",
+    )
+    second.write_text(
+        "Second independent corpus document with different words for BPE training.",
+        encoding="utf-8",
+    )
+    output = tmp_path / "tokenizer.json"
+    original = tokenizer_module.build_source_provenance
+
+    def capture_then_mutate(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if mutation == "replace":
+            first.write_text(
+                "Replaced content after provenance capture with entirely new tokens.",
+                encoding="utf-8",
+            )
+        elif mutation == "add":
+            (corpus_dir / "added.txt").write_text(
+                "A third independent document added after provenance capture.",
+                encoding="utf-8",
+            )
+        else:
+            second.unlink()
+        return result
+
+    monkeypatch.setattr(tokenizer_module, "build_source_provenance", capture_then_mutate)
+    with pytest.raises(RuntimeError, match="changed"):
+        train_tokenizer(
+            [corpus_dir],
+            output,
+            vocab_size=300,
+            min_frequency=1,
+            validation_fraction=0.25,
+        )
+    assert not output.exists()
+    assert not Path(str(output) + ".qmini.json").exists()
+
+
+def test_tokenizer_aborts_if_source_changes_while_lazy_iterator_is_consumed(
+    tmp_path, monkeypatch
+):
+    import qmini.tokenizer as tokenizer_module
+
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(
+        "First independent source document with enough words to train a tokenizer."
+        "\n\n"
+        "Second independent source document with other words to train a tokenizer.",
+        encoding="utf-8",
+    )
+    output = tmp_path / "tokenizer.json"
+    original = tokenizer_module.iter_training_text_records
+
+    def mutate_then_iter(paths, **kwargs):
+        corpus.write_text(
+            "Changed source text after pre-fit validation and before lazy iteration."
+            "\n\n"
+            "A second changed source document with different tokens.",
+            encoding="utf-8",
+        )
+        yield from original(paths, **kwargs)
+
+    monkeypatch.setattr(tokenizer_module, "iter_training_text_records", mutate_then_iter)
+    with pytest.raises(RuntimeError, match="changed during tokenizer fitting"):
+        train_tokenizer(
+            [corpus],
+            output,
+            vocab_size=300,
+            min_frequency=1,
+            validation_fraction=0.25,
+        )
+    assert not output.exists()
+    assert not Path(str(output) + ".qmini.json").exists()
