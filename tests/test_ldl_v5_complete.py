@@ -93,3 +93,40 @@ def test_all_padding_batch_has_no_auxiliary_training_signal():
     assert float(out["mtp_loss"]) == 0.0
     assert float(out["loss"]) == 0.0
     out["loss"].backward()
+
+
+def test_pcgrad_projects_conflicting_auxiliary_gradient_and_caps_norm():
+    from qmini_ldl_v5_complete import FastTwoPassPCGradShield
+
+    p = nn.Parameter(torch.tensor([1.0, 1.0]))
+    main = p[0] - p[1]
+    aux = -p[0]
+    stats = FastTwoPassPCGradShield(max_aux_ratio=0.25).backward([p], main, aux)
+    g_main = torch.tensor([1.0, -1.0])
+    assert stats["conflict"] is True
+    assert torch.dot(p.grad, g_main) >= -1e-6
+    assert stats["aux_norm_capped"] <= 0.25 * stats["main_norm"] + 1e-6
+
+
+def test_healer_restores_optimizer_moments_and_reduces_learning_rate():
+    model = nn.Linear(2, 1)
+    opt = torch.optim.AdamW(model.parameters(), lr=0.02)
+    (model(torch.ones(1, 2)).sum()).backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    before_state = {
+        p: {k: v.clone() if torch.is_tensor(v) else v for k, v in opt.state[p].items()}
+        for p in model.parameters()
+    }
+    healer = AutoHealCircuitBreaker(model, opt, warmup=0, max_skips=1)
+    (model(torch.full((1, 2), 3.0)).sum()).backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    assert healer.check_and_heal(model, opt, float("nan"), float("inf")) is False
+    assert opt.param_groups[0]["lr"] == 0.01
+    for p in model.parameters():
+        for key, value in before_state[p].items():
+            if torch.is_tensor(value):
+                assert torch.equal(opt.state[p][key].cpu(), value.cpu())
+            else:
+                assert opt.state[p][key] == value
