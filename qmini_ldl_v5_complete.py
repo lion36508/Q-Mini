@@ -871,6 +871,7 @@ class ManifoldHyperConnection(nn.Module):
     def __init__(self, d_model, streams=4, iterations=8):
         super().__init__()
         d_model = _positive_int(d_model, "d_model")
+        self.d_model = d_model
         self.streams = _positive_int(streams, "streams")
         self.iterations = _positive_int(iterations, "iterations")
         self.map = nn.Linear(d_model, self.streams * self.streams)
@@ -879,6 +880,8 @@ class ManifoldHyperConnection(nn.Module):
 
     def forward(self, x):
         # x: [B,T,S,D]
+        if x.ndim != 4 or x.shape[-1] != self.d_model:
+            raise ValueError("mHC input must have shape [batch, time, streams, d_model].")
         b, t, s, d = x.shape
         if s != self.streams:
             raise ValueError("Stream count differs from configured mHC.")
@@ -902,11 +905,12 @@ class CellularSheafConsistency(nn.Module):
         super().__init__()
         d_edge = _positive_int(d_edge, "d_edge")
         n_steps = _positive_int(n_steps, "n_steps")
+        self.d_model = d_model
         self.n_steps = n_steps
         self.map = nn.Parameter(torch.randn(d_edge, d_model) / math.sqrt(d_model))
 
     def forward(self, streams: torch.Tensor):
-        if streams.ndim != 4:
+        if streams.ndim != 4 or streams.shape[-1] != self.d_model:
             raise ValueError("Sheaf input must have shape [batch, time, streams, d_model].")
         x = streams.float()
         # Frobenius normalization implies ||F||_2 <= ||F||_F <= 1.
@@ -984,6 +988,8 @@ class PortHamiltonianField(nn.Module):
         self.drive = GroupLiquidLinear(d_model, d_model)
 
     def field(self, s, e):
+        if s.shape != e.shape or s.shape[-1] != self.u.shape[0]:
+            raise ValueError("Hamiltonian state and drive must share [..., d_model] shape.")
         j = (s @ self.v) @ self.u.T - (s @ self.u) @ self.v.T
         r = (s @ self.r) @ self.r.T + (F.softplus(self.gamma) + 1e-3) * s
         return j - r + self.drive(e)
@@ -1280,6 +1286,7 @@ class GlobalWorkspaceBridge(nn.Module):
     def __init__(self, d_model: int, max_modules: int = 3):
         super().__init__()
         d_model = _positive_int(d_model, "d_model")
+        self.d_model = d_model
         self.max_modules = _positive_int(max_modules, "max_modules")
         self.norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(self.max_modules)])
         self.projections = nn.ModuleList([
@@ -1289,11 +1296,20 @@ class GlobalWorkspaceBridge(nn.Module):
         self.output_norm = nn.LayerNorm(d_model)
 
     def forward(self, modules):
+        if not isinstance(modules, (tuple, list)):
+            raise ValueError("Global workspace inputs must be a list or tuple of streams.")
         active = [(index, value) for index, value in enumerate(modules) if value is not None]
         if not active:
             raise ValueError("Global workspace requires at least one active module.")
         if any(index >= self.max_modules for index, _ in active):
             raise ValueError("More modules supplied than workspace capacity.")
+        shapes = [tuple(value.shape) for _, value in active]
+        if (
+            any(not torch.is_tensor(value) or value.ndim < 2 or value.shape[-1] != self.d_model
+                for _, value in active)
+            or any(shape != shapes[0] for shape in shapes[1:])
+        ):
+            raise ValueError("All active workspace streams must share shape [..., d_model].")
         normalized = [self.norms[index](value) for index, value in active]
         scores = torch.cat([self.salience(value) for value in normalized], dim=-1) / 0.7
         weights = exact_sparsemax(scores, dim=-1)
