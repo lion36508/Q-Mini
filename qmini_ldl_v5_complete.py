@@ -432,6 +432,45 @@ class ManifoldHyperConnection(nn.Module):
         return mixed + post.unsqueeze(-1) * read.unsqueeze(2)
 
 
+
+class CellularSheafConsistency(nn.Module):
+    """Energy-decreasing graph consistency update over parallel stream views."""
+    def __init__(self, d_model: int, d_edge: int = 32, n_steps: int = 2):
+        super().__init__()
+        if d_edge < 1 or n_steps < 1:
+            raise ValueError("d_edge and n_steps must be positive.")
+        self.n_steps = n_steps
+        self.map = nn.Parameter(torch.randn(d_edge, d_model) / math.sqrt(d_model))
+
+    def forward(self, streams: torch.Tensor):
+        if streams.ndim != 4:
+            raise ValueError("Sheaf input must have shape [batch, time, streams, d_model].")
+        x = streams.float()
+        # Frobenius normalization implies ||F||_2 <= ||F||_F <= 1.
+        f_map = self.map.float() / self.map.float().norm().clamp_min(1e-8)
+        normalized = F.normalize(x, dim=-1, eps=1e-6)
+        similarity = torch.einsum("btkd,btjd->btkj", normalized, normalized)
+        count = x.shape[2]
+        diag = torch.eye(count, device=x.device, dtype=torch.bool).view(1, 1, count, count)
+        adjacency = torch.sigmoid(2.0 * similarity).masked_fill(diag, 0.0)
+        adjacency = 0.5 * (adjacency + adjacency.transpose(-1, -2))
+        max_degree = adjacency.sum(dim=-1).amax(dim=-1).clamp_min(1e-6)
+        eta = (0.45 / max_degree).view(*max_degree.shape, 1, 1)
+
+        value = x
+        energy = torch.zeros(x.shape[:2], device=x.device, dtype=torch.float32)
+        for _ in range(self.n_steps):
+            mapped = torch.einsum("ed,btkd->btke", f_map, value)
+            diff = mapped.unsqueeze(3) - mapped.unsqueeze(2)
+            energy = 0.5 * (
+                adjacency * diff.square().sum(dim=-1)
+            ).sum(dim=(-2, -1))
+            lap_mapped = (adjacency.unsqueeze(-1) * diff).sum(dim=3)
+            lap_value = torch.einsum("ed,btke->btkd", f_map, lap_mapped)
+            value = value - eta * lap_value
+        return value.to(streams.dtype), energy
+
+
 class PyramidalDendriticSparseFFN(nn.Module):
     def __init__(self, d_model, d_hidden, sparsity=0.7):
         super().__init__()
@@ -612,6 +651,7 @@ class QMiniLDLv5(nn.Module):
         self.embedding.weight._is_embedding = True
         self.memory = ZAME6Memory(d_model, n_banks, top_banks, n_slots, chunk_size)
         self.mhc = ManifoldHyperConnection(d_model, streams=4, iterations=8)
+        self.sheaf = CellularSheafConsistency(d_model, d_edge=min(32, d_model), n_steps=2)
         self.ffn = PyramidalDendriticSparseFFN(d_model, d_hidden)
         self.router = CausalSinkhornRouter(d_model, n_experts=4, top_k=2)
         self.experts = nn.ModuleList([
@@ -631,14 +671,23 @@ class QMiniLDLv5(nn.Module):
         return F.linear(self.final_norm(state), self.embedding.weight)
 
     def forward(self, input_ids, targets=None, eos_mask=None, states=None,
-                n_loops=None, ignore_index=-100, alu_targets=None):
+                n_loops=None, ignore_index=-100, alu_targets=None,
+                run_alu=False, alu_registers=None, alu_valid=None,
+                alu_command=None, alu_sample=False, alu_rewards=None,
+                alu_old_log_prob=None, input_embedding_perturbation=None):
         if input_ids.ndim != 2:
             raise ValueError("input_ids must have shape [batch, sequence].")
         h = self.embedding(input_ids)
+        if input_embedding_perturbation is not None:
+            if input_embedding_perturbation.shape != h.shape:
+                raise ValueError("Embedding perturbation must match embedding shape.")
+            h = h + input_embedding_perturbation.to(device=h.device, dtype=h.dtype)
         mem, mem_state = self.memory(h, eos_mask=eos_mask,
                                      state=None if states is None else states.get("memory"))
         streams = (h + mem).unsqueeze(2).expand(-1, -1, 4, -1).contiguous()
-        anchor = self.mhc(streams).mean(dim=2)
+        streams = self.mhc(streams)
+        streams, sheaf_energy = self.sheaf(streams)
+        anchor = streams.mean(dim=2)
         s = torch.zeros_like(anchor) if not self.training else 0.05 * torch.tanh(anchor)
         count = max(1, min(self.max_loops, int(n_loops or 2)))
         loop_states, lams, route_assignments = [], [], []
@@ -675,9 +724,34 @@ class QMiniLDLv5(nn.Module):
                     for i in range(count))
         final = self.final_norm(final + anchor)
         logits = F.linear(final, self.embedding.weight)
-        out = {"logits": logits, "h_final": final, "states": {"memory": mem_state},
-               "ponder_probs": probs, "alu_logits": self.alu.policy_logits(
-                   final, torch.ones(input_ids.shape[0], 32, device=input_ids.device, dtype=torch.bool))}
+        out_states = {"memory": mem_state}
+        alu_result = None
+        previous_alu_registers = states.get("alu_registers") if states is not None else None
+        previous_alu_valid = states.get("alu_valid") if states is not None else None
+        registers = alu_registers if alu_registers is not None else previous_alu_registers
+        register_valid = alu_valid if alu_valid is not None else previous_alu_valid
+        if registers is None:
+            registers = torch.zeros((input_ids.shape[0], self.alu.n_slots),
+                                    device=input_ids.device, dtype=torch.float64)
+        if register_valid is None:
+            register_valid = torch.zeros((input_ids.shape[0], self.alu.n_slots),
+                                          device=input_ids.device, dtype=torch.bool)
+        alu_hidden = final[:, -1, :]
+        out["sheaf_energy"] = sheaf_energy
+        out["sheaf_loss"] = sheaf_energy.mean()
+        out["alu_logits"] = self.alu.policy_logits(alu_hidden, register_valid)
+        if run_alu:
+            alu_result = self.alu.step(
+                alu_hidden, registers, register_valid,
+                sample=alu_sample, forced_cmd=alu_command,
+            )
+            out["alu"] = alu_result
+            out_states["alu_registers"] = alu_result["registers"]
+            out_states["alu_valid"] = alu_result["valid"]
+        elif previous_alu_registers is not None:
+            out_states["alu_registers"] = previous_alu_registers
+            out_states["alu_valid"] = previous_alu_valid
+        out["states"] = out_states
         if targets is not None:
             ce = masked_ce(logits, targets, ignore_index)
             z = masked_output_z_loss(logits, targets, ignore_index)
@@ -691,14 +765,139 @@ class QMiniLDLv5(nn.Module):
                 mtp_loss = 0.3 * masked_mean(mtp_each, valid_pair)
             else:
                 mtp_loss = logits.sum() * 0.0
+            sheaf_loss = masked_mean(sheaf_energy, targets.ne(ignore_index))
             alu_loss = logits.sum() * 0.0
+            grpo_loss = logits.sum() * 0.0
             if alu_targets is not None:
-                valid_regs = torch.ones(input_ids.shape[0], 32, device=input_ids.device, dtype=torch.bool)
-                alu_loss = self.alu.rule_trace_loss(final.mean(dim=1), valid_regs, alu_targets)
-            loss = ce + z + mtp_loss + 0.02 * ponder_kl + alu_loss
+                trace_valid = register_valid if alu_valid is not None or previous_alu_valid is not None else torch.ones_like(register_valid)
+                alu_loss = self.alu.rule_trace_loss(alu_hidden, trace_valid, alu_targets)
+            if alu_rewards is not None:
+                if alu_result is None or alu_old_log_prob is None:
+                    raise ValueError("GRPO rewards require run_alu=True and alu_old_log_prob.")
+                grpo_loss = self.alu.grpo_loss(
+                    alu_result["log_prob"], alu_old_log_prob, alu_rewards
+                )
+            loss = ce + z + mtp_loss + 0.02 * ponder_kl + 0.01 * sheaf_loss + alu_loss + grpo_loss
             out.update({"ce_loss": ce, "z_loss": z, "mtp_loss": mtp_loss,
-                        "ponder_kl": ponder_kl, "alu_loss": alu_loss, "loss": loss})
+                        "ponder_kl": ponder_kl, "sheaf_loss": sheaf_loss,
+                        "alu_loss": alu_loss, "grpo_loss": grpo_loss, "loss": loss})
         return out
+
+
+
+
+@torch.no_grad()
+def estimate_lyapunov_ftle(model, input_ids, epsilon=1e-3, steps=1, seed=123):
+    """Estimate local representation sensitivity under a small embedding perturbation."""
+    if epsilon <= 0 or steps < 1:
+        raise ValueError("epsilon and steps must be positive.")
+    was_training = model.training
+    model.eval()
+    generator = torch.Generator(device=input_ids.device)
+    generator.manual_seed(seed)
+    try:
+        embedding = model.embedding(input_ids)
+        perturbation = torch.randn(
+            embedding.shape, device=embedding.device, dtype=embedding.dtype,
+            generator=generator,
+        )
+        perturbation = safe_l2_normalize(perturbation) * epsilon
+        base = model(input_ids, n_loops=steps)["h_final"]
+        perturbed = model(
+            input_ids, n_loops=steps,
+            input_embedding_perturbation=perturbation,
+        )["h_final"]
+        distance = safe_norm(perturbed.float() - base.float(), dim=-1, keepdim=False).mean()
+        ftle = torch.log(distance.clamp_min(1e-12) / epsilon) / float(steps)
+        confidence = torch.sigmoid(-ftle)
+        return ftle, confidence
+    finally:
+        model.train(was_training)
+
+
+@torch.no_grad()
+def run_preflight_audit(model: QMiniLDLv5, seed: int = 1729):
+    """Seven bounded CPU/GPU checks; diagnostic evidence, not a proof of correctness."""
+    was_training = model.training
+    old_bias = model.router.expert_bias.detach().clone()
+    old_load = model.router.ema_load.detach().clone()
+    model.eval()
+    checks = {}
+    device = next(model.parameters()).device
+    vocab = model.vocab_size
+    generator = torch.Generator(device=device)
+    generator.manual_seed(seed)
+    try:
+        prefix = torch.randint(0, vocab, (2, 10), device=device, generator=generator)
+        altered = prefix.clone()
+        altered[:, 6:] = torch.randint(0, vocab, altered[:, 6:].shape, device=device, generator=generator)
+        a = model(prefix)["logits"][:, :6]
+        b = model(altered)["logits"][:, :6]
+        causal_error = float((a - b).abs().max())
+        checks["1_causal_prefix"] = (causal_error < 1e-5, f"max_diff={causal_error:.2e}")
+
+        zeros = torch.zeros((2, 8), device=device, dtype=torch.long)
+        maximum = torch.full_like(zeros, vocab - 1)
+        finite_extremes = bool(
+            torch.isfinite(model(zeros)["logits"]).all()
+            and torch.isfinite(model(maximum)["logits"]).all()
+        )
+        checks["2_extreme_token_ids"] = (finite_extremes, "finite")
+
+        deterministic_a = model(prefix)["logits"]
+        deterministic_b = model(prefix)["logits"]
+        deterministic_error = float((deterministic_a - deterministic_b).abs().max())
+        checks["3_eval_determinism"] = (
+            deterministic_error < 1e-5, f"max_diff={deterministic_error:.2e}"
+        )
+
+        long_ids = torch.randint(0, vocab, (1, 48), device=device, generator=generator)
+        long_rms = float(model(long_ids)["logits"].float().square().mean().sqrt())
+        checks["4_long_context_rms"] = (
+            math.isfinite(long_rms) and long_rms < 100.0, f"rms={long_rms:.3f}"
+        )
+
+        y = torch.randint(0, vocab, prefix.shape, device=device, generator=generator)
+        y[:, -3:] = -100
+        model.train()
+        model.zero_grad(set_to_none=True)
+        train_out = model(prefix, targets=y)
+        train_out["loss"].backward()
+        bad_gradients = sum(
+            int(p.grad is not None and not torch.isfinite(p.grad).all())
+            for p in model.parameters()
+        )
+        active_gradients = sum(
+            int(p.grad is not None and bool(p.grad.detach().abs().max() > 0))
+            for p in model.parameters()
+        )
+        total_parameters = sum(int(p.requires_grad) for p in model.parameters())
+        healthy = bad_gradients == 0 and active_gradients / max(1, total_parameters) >= 0.50
+        checks["5_gradient_and_padding_health"] = (
+            healthy, f"nonfinite={bad_gradients}, active={active_gradients}/{total_parameters}"
+        )
+        model.zero_grad(set_to_none=True)
+        model.eval()
+
+        ponder = model(prefix)["ponder_probs"]
+        sums = ponder.sum(dim=0)
+        ponder_ok = bool(
+            torch.isfinite(ponder).all()
+            and torch.allclose(sums, torch.ones_like(sums), atol=1e-5)
+        )
+        checks["6_ponder_distribution"] = (ponder_ok, "finite and normalized")
+
+        variance = float(model(prefix)["logits"].float().var(dim=1, unbiased=False).mean())
+        checks["7_representation_variance"] = (
+            math.isfinite(variance) and variance > 1e-8, f"variance={variance:.3e}"
+        )
+        return {"passed": all(value[0] for value in checks.values()), "checks": checks}
+    finally:
+        model.router.expert_bias.copy_(old_bias)
+        model.router.ema_load.copy_(old_load)
+        model.zero_grad(set_to_none=True)
+        model.train(was_training)
+
 
 
 
@@ -1045,7 +1244,7 @@ def run_self_tests():
     # 6. All-padding CE and z-loss return finite differentiable zero.
     lg = torch.randn(2, 5, 17, requires_grad=True); tgt = torch.full((2, 5), -100)
     loss = masked_ce(lg, tgt) + masked_output_z_loss(lg, tgt)
-    assert torch.isfinite(loss) and float(loss) == 0.0
+    assert torch.isfinite(loss) and float(loss.detach()) == 0.0
     loss.backward(); assert torch.isfinite(lg.grad).all()
 
     # 7. MTP pair mask drops a target if either side is padding.
