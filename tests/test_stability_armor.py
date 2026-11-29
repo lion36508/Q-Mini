@@ -312,3 +312,23 @@ def test_preflight_auditor_catches_leaky_model_and_passes_clean_model() -> None:
     assert result["passed"] is True, auditor.format_report(result)
     assert all(check["passed"] for check in result["checks"].values())
     assert "OVERALL: PASS" in auditor.format_report(result)
+
+
+def test_safe_math_rejects_nan_and_infinite_parameters() -> None:
+    with pytest.raises(ValueError, match="finite positive"):
+        safe_norm(torch.ones(2), eps=float("nan"))
+    with pytest.raises(ValueError, match="finite positive"):
+        safe_exp(torch.ones(2), max_val=float("inf"))
+
+
+def test_causal_router_rejects_invalid_logits_and_stream_state() -> None:
+    router = CausalSinkhornRouter(d_model=8, n_experts=4, top_k=2)
+    logits = torch.zeros(1, 3, 4)
+    bad_logits = logits.clone()
+    bad_logits[0, 1, 2] = float("nan")
+    with pytest.raises(ValueError, match="logits must be finite"):
+        router.forward_logits(bad_logits)
+    bad_state = router.get_stream_state()
+    bad_state.ema_col_load = torch.tensor([0.5, 0.5, 0.5, 0.5])
+    with pytest.raises(ValueError, match="must sum to 1.0"):
+        router.forward_logits(logits, state=bad_state)
