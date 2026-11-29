@@ -953,3 +953,40 @@ def test_model_wide_fisher_sleep_consolidates_named_5sym_weights():
     assert not torch.equal(original_weight, model[0].weight)
     assert torch.equal(original_bias, model[0].bias)
     assert torch.isfinite(model[0].weight).all()
+
+
+
+def test_checkpoint_shape_mismatch_is_rejected_before_model_mutation(tmp_path):
+    from qmini_ldl_v5_complete import load_ldl_checkpoint, save_ldl_checkpoint
+
+    source = nn.Linear(4, 3)
+    target = nn.Linear(5, 3)
+    path = tmp_path / "shape-mismatch.pt"
+    save_ldl_checkpoint(path, source, step=4)
+    before = {name: value.clone() for name, value in target.state_dict().items()}
+    try:
+        load_ldl_checkpoint(path, target, strict=False)
+    except ValueError as exc:
+        assert "shape/type mismatch" in str(exc)
+    else:
+        raise AssertionError("Mismatched parameter shape was accepted")
+    for name, value in before.items():
+        assert torch.equal(target.state_dict()[name], value)
+
+
+def test_checkpoint_restore_rng_false_preserves_current_random_stream(tmp_path):
+    from qmini_ldl_v5_complete import load_ldl_checkpoint, save_ldl_checkpoint
+
+    model = nn.Linear(3, 2)
+    path = tmp_path / "rng-opt-out.pt"
+    save_ldl_checkpoint(path, model, step=2)
+    torch.manual_seed(131)
+    random_before = torch.rand(5)
+    python_before = __import__("random").random()
+    numpy_before = float(__import__("numpy").random.random())
+    torch.manual_seed(131)
+    model2 = nn.Linear(3, 2)
+    load_ldl_checkpoint(path, model2, restore_rng=False)
+    assert torch.equal(torch.rand(5), random_before)
+    assert __import__("random").random() == python_before
+    assert float(__import__("numpy").random.random()) == numpy_before
