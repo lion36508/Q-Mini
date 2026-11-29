@@ -331,13 +331,13 @@ def save_qma_v2(
             })
 
     raw_body = b"".join(body_parts)
-    compressed_body = zlib.compress(raw_body, level=9)
-    compressed = len(compressed_body) < len(raw_body)
-    payload = compressed_body if compressed else raw_body
     if len(raw_body) > MAX_QMA_BODY_BYTES:
         raise ValueError(
             f"QMA6 uncompressed payload exceeds the {MAX_QMA_BODY_BYTES}-byte safety limit."
         )
+    compressed_body = zlib.compress(raw_body, level=9)
+    compressed = len(compressed_body) < len(raw_body)
+    payload = compressed_body if compressed else raw_body
     header = {
         "format": "qmini-ldl-5sym-v2",
         "config": config or {},
@@ -395,7 +395,8 @@ def load_qma_v2(path: str | Path):
     if header_len <= 0 or header_len > MAX_QMA_HEADER_BYTES or 8 + header_len + 4 > len(raw):
         raise ValueError("Invalid or oversized QMA6 header length.")
     try:
-        header = json.loads(raw[8:8 + header_len].decode("utf-8"))
+        header_bytes = raw[8:8 + header_len]
+        header = json.loads(header_bytes.decode("utf-8"))
         expected_crc = struct.unpack("<I", raw[8 + header_len:12 + header_len])[0]
         payload = raw[12 + header_len:]
     except (UnicodeDecodeError, json.JSONDecodeError, struct.error) as exc:
@@ -438,13 +439,18 @@ def load_qma_v2(path: str | Path):
 
     if header.get("format") != "qmini-ldl-5sym-v2":
         raise ValueError("Unsupported QMA6 archive format.")
-    if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
+    if (zlib.crc32(header_bytes + body) & 0xFFFFFFFF) != expected_crc:
         raise ValueError("QMA6 CRC32 checksum mismatch.")
 
     if not isinstance(header.get("config", {}), dict):
         raise ValueError("QMA6 config metadata must be a dictionary.")
-    tokenizer_len = int(header.get("tokenizer_byte_len", 0))
-    if tokenizer_len < 0 or tokenizer_len > len(body):
+    tokenizer_len = header.get("tokenizer_byte_len", 0)
+    if (
+        isinstance(tokenizer_len, bool)
+        or not isinstance(tokenizer_len, int)
+        or tokenizer_len < 0
+        or tokenizer_len > len(body)
+    ):
         raise ValueError("Invalid tokenizer byte length in QMA6 archive.")
     tokenizer = body[:tokenizer_len]
     cursor = tokenizer_len
