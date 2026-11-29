@@ -13,8 +13,11 @@ from qmini.stability import (
     ProgressiveReZeroGate,
     TaskFirstGradShield,
     apply_doc_boundary_reset,
+    output_z_loss,
     safe_arccosh,
+    safe_exp,
     safe_l2_normalize,
+    safe_norm,
     smooth_state_ceiling,
     softcap_logits,
     trust_region_clip_update,
@@ -26,6 +29,11 @@ def test_safe_math_zero_and_boundary_gradients() -> None:
     x = torch.zeros(3, 8, dtype=torch.float32, requires_grad=True)
     normalized = safe_l2_normalize(x, dim=-1)
     assert torch.isfinite(normalized).all()
+    zero_norm = safe_norm(x, dim=-1)
+    assert torch.isfinite(zero_norm).all()
+    zero_norm.sum().backward()
+    assert x.grad is not None and torch.count_nonzero(x.grad).item() == 0
+    x.grad = None
     normalized.sum().backward()
     assert x.grad is not None
     assert torch.isfinite(x.grad).all()
@@ -48,6 +56,8 @@ def test_safe_math_zero_and_boundary_gradients() -> None:
     assert bool((capped > -30.0).all())
     assert bool((capped < 30.0).all())
     assert torch.isfinite(capped).all()
+    assert torch.isfinite(safe_exp(torch.tensor([-1e6, 1e6]))).all()
+    assert torch.isfinite(output_z_loss(logits)).all()
 
     reset_state = torch.ones(3, 4, 8)
     reset = apply_doc_boundary_reset(
@@ -197,6 +207,7 @@ def test_vicreg_dormant_reviver_and_loss_gated_curriculum() -> None:
     assert torch.equal(before, after)
     assert torch.count_nonzero(w_in[:5] - incoming_before[:5]).item() > 0
     assert torch.count_nonzero(w_in[:5]).item() > 0
+    assert reviver.last_revived_indices.numel() == revived
     assert torch.count_nonzero(w_out[:, :5]).item() == 0
 
     curriculum = LossGatedCurriculum()
