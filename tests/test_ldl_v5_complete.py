@@ -1737,3 +1737,37 @@ def test_workspace_and_dendritic_ffn_reject_invalid_stream_types_and_context():
             pass
         else:
             raise AssertionError("Invalid workspace or dendritic FFN input was accepted")
+
+
+
+def test_full_ldl_model_qma6_export_import_matches_quantized_module_manifest(tmp_path):
+    from qmini_ldl_v5_complete import (
+        QMiniLDLv5,
+        load_qma_into_model,
+        load_qma_v2,
+        save_qma_v2,
+    )
+
+    torch.manual_seed(181)
+    model = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    path = tmp_path / "ldl-reference.qma"
+    stats = save_qma_v2(path, model, config={"preset": "unit-test"})
+    header, state, tokenizer = load_qma_v2(path)
+    assert stats["q5_params"] > 0
+    assert tokenizer == b""
+    assert len([item for item in header["tensors"] if item["kind"] == "q5_g64_ld6"]) > 10
+
+    clone = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    loaded_header, loaded_tokenizer = load_qma_into_model(clone, path)
+    assert loaded_header["config"] == {"preset": "unit-test"}
+    assert loaded_tokenizer == b""
+    assert set(state) == set(clone.state_dict())
+    with torch.no_grad():
+        output = clone(torch.randint(0, 24, (1, 4)))
+    assert torch.isfinite(output["logits"]).all()
