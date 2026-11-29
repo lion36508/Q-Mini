@@ -773,6 +773,7 @@ class CausalSinkhornRouter(nn.Module):
         rho=0.95, sinkhorn_iters=3, bias_lr=0.01,
     ):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
         n_experts = _positive_int(n_experts, "n_experts")
         top_k = _positive_int(top_k, "top_k")
         sinkhorn_iters = _positive_int(sinkhorn_iters, "sinkhorn_iters")
@@ -869,11 +870,12 @@ class ManifoldHyperConnection(nn.Module):
     """Finite-iteration Birkhoff residual mixer; balancing is approximate."""
     def __init__(self, d_model, streams=4, iterations=8):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
         self.streams = _positive_int(streams, "streams")
         self.iterations = _positive_int(iterations, "iterations")
-        self.map = nn.Linear(d_model, streams * streams)
-        self.pre = nn.Linear(d_model, streams)
-        self.post = nn.Linear(d_model, streams)
+        self.map = nn.Linear(d_model, self.streams * self.streams)
+        self.pre = nn.Linear(d_model, self.streams)
+        self.post = nn.Linear(d_model, self.streams)
 
     def forward(self, x):
         # x: [B,T,S,D]
@@ -942,6 +944,10 @@ class CellularSheafConsistency(nn.Module):
 class PyramidalDendriticSparseFFN(nn.Module):
     def __init__(self, d_model, d_hidden, sparsity=0.7):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
+        d_hidden = _positive_int(d_hidden, "d_hidden")
+        if not math.isfinite(float(sparsity)) or not 0.0 <= sparsity <= 1.0:
+            raise ValueError("sparsity must be finite and in [0, 1].")
         self.basal = GroupLiquidLinear(d_model, d_hidden)
         self.apical = GroupLiquidLinear(d_model, d_hidden)
         self.up = GroupLiquidLinear(d_model, d_hidden)
@@ -966,6 +972,7 @@ class PortHamiltonianField(nn.Module):
     """Low-rank skew flow plus positive dissipation; midpoint-style update."""
     def __init__(self, d_model, rank=16, step=0.2):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
         rank = _positive_int(rank, "rank")
         if not math.isfinite(float(step)) or step <= 0:
             raise ValueError("Port-Hamiltonian step must be finite and positive.")
@@ -1207,7 +1214,8 @@ class InductionCopyCircuit(nn.Module):
             raise ValueError("Induction-copy temperature must be finite and positive.")
         if not math.isfinite(float(threshold)):
             raise ValueError("Induction-copy threshold must be finite.")
-        self.d_model, self.n_slots = d_model, n_slots
+        self.d_model = _positive_int(d_model, "d_model")
+        self.n_slots = n_slots
         self.threshold, self.temperature = float(threshold), float(temperature)
         self.key_proj = GroupLiquidLinear(d_model, d_model, bias=False)
         self.value_proj = GroupLiquidLinear(d_model, d_model, bias=False)
@@ -1271,10 +1279,11 @@ class GlobalWorkspaceBridge(nn.Module):
     """Sparsemax competitive fusion of thought, anchor and associative recall."""
     def __init__(self, d_model: int, max_modules: int = 3):
         super().__init__()
-        self.max_modules = max_modules
-        self.norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(max_modules)])
+        d_model = _positive_int(d_model, "d_model")
+        self.max_modules = _positive_int(max_modules, "max_modules")
+        self.norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(self.max_modules)])
         self.projections = nn.ModuleList([
-            GroupLiquidLinear(d_model, d_model, bias=False) for _ in range(max_modules)
+            GroupLiquidLinear(d_model, d_model, bias=False) for _ in range(self.max_modules)
         ])
         self.salience = nn.Linear(d_model, 1, bias=False)
         self.output_norm = nn.LayerNorm(d_model)
