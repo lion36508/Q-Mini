@@ -198,3 +198,84 @@ def test_actual_one_batch_training_step_updates_model():
     assert result["updated"] is True
     assert torch.isfinite(torch.tensor(result["loss"]))
     assert not torch.equal(before, model.embedding.weight.detach())
+
+
+
+def test_sheaf_energy_is_non_increasing():
+    from qmini_ldl_v5_complete import CellularSheafConsistency
+
+    torch.manual_seed(31)
+    sheaf = CellularSheafConsistency(d_model=32, d_edge=16, n_steps=1)
+    streams = torch.randn(2, 5, 4, 32)
+    refined, energy_before = sheaf(streams)
+    _, energy_after = sheaf(refined)
+    assert torch.all(energy_after <= energy_before + 1e-5)
+
+
+def test_model_alu_executes_and_persists_register_state():
+    model = QMiniLDLv5(
+        vocab_size=40, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    ).eval()
+    ids = torch.randint(0, 40, (1, 4))
+    registers = torch.zeros(1, 32, dtype=torch.float64)
+    valid = torch.zeros(1, 32, dtype=torch.bool)
+    registers[0, 0], registers[0, 1] = 3.0, 5.0
+    valid[0, 0] = valid[0, 1] = True
+    with torch.no_grad():
+        first = model(
+            ids, run_alu=True, alu_registers=registers, alu_valid=valid,
+            alu_command=(2, 0, 1, 2),
+        )
+        assert first["alu"]["valid_result"].tolist() == [True]
+        assert float(first["alu"]["value"][0]) == 15.0
+        second = model(
+            ids[:, :1], states=first["states"], run_alu=True,
+            alu_command=(0, 2, 2, 3),
+        )
+    assert float(second["states"]["alu_registers"][0, 3]) == 30.0
+    assert bool(second["states"]["alu_valid"][0, 3])
+
+
+def test_integrated_preflight_auditor_and_lyapunov_diagnostic():
+    from qmini_ldl_v5_complete import estimate_lyapunov_ftle, run_preflight_audit
+
+    model = QMiniLDLv5(
+        vocab_size=32, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=4,
+    )
+    report = run_preflight_audit(model)
+    assert len(report["checks"]) == 7
+    assert all(isinstance(item, tuple) and len(item) == 2 for item in report["checks"].values())
+    ids = torch.randint(0, 32, (1, 6))
+    ftle, confidence = estimate_lyapunov_ftle(model, ids, epsilon=1e-3, steps=1)
+    assert torch.isfinite(ftle)
+    assert torch.isfinite(confidence)
+    assert 0.0 <= float(confidence) <= 1.0
+
+
+def test_integrated_alu_grpo_loss_is_trainable():
+    model = QMiniLDLv5(
+        vocab_size=32, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    ids = torch.randint(0, 32, (2, 4))
+    registers = torch.zeros(2, 32, dtype=torch.float64)
+    valid = torch.zeros(2, 32, dtype=torch.bool)
+    registers[:, 0], registers[:, 1] = 3.0, 4.0
+    valid[:, 0] = valid[:, 1] = True
+    with torch.no_grad():
+        old = model(
+            ids, run_alu=True, alu_registers=registers, alu_valid=valid,
+            alu_command=(2, 0, 1, 2),
+        )["alu"]["log_prob"]
+    result = model(
+        ids, targets=torch.randint(0, 32, (2, 4)), run_alu=True,
+        alu_registers=registers, alu_valid=valid,
+        alu_command=(2, 0, 1, 2), alu_rewards=torch.tensor([1.0, 0.0]),
+        alu_old_log_prob=old.detach() + 0.05,
+    )
+    assert torch.isfinite(result["grpo_loss"])
+    result["loss"].backward()
+    assert model.alu.op.weight.grad is not None
+    assert model.alu.op.weight.grad.abs().sum() > 0
