@@ -1660,3 +1660,30 @@ def test_ponder_distribution_rejects_out_of_range_or_nonfinite_halting_probabili
             assert "halting probabilities" in str(exc)
         else:
             raise AssertionError("Invalid PonderNet probability was accepted")
+
+
+
+def test_standalone_module_constructors_reject_invalid_dimensions_and_sparsity():
+    from qmini_ldl_v5_complete import (
+        CausalSinkhornRouter,
+        GlobalWorkspaceBridge,
+        ManifoldHyperConnection,
+        PortHamiltonianField,
+        PyramidalDendriticSparseFFN,
+    )
+
+    bad_constructors = (
+        lambda: CausalSinkhornRouter(0),
+        lambda: ManifoldHyperConnection(16, streams=0),
+        lambda: PortHamiltonianField(16, rank=0),
+        lambda: GlobalWorkspaceBridge(16, max_modules=0),
+        lambda: PyramidalDendriticSparseFFN(16, 32, sparsity=1.2),
+        lambda: PyramidalDendriticSparseFFN(16, 0, sparsity=0.5),
+    )
+    for constructor in bad_constructors:
+        try:
+            constructor()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid standalone module configuration was accepted")
