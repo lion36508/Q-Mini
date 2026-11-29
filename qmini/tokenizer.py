@@ -45,7 +45,9 @@ def train_tokenizer(
     # Freeze the caller's path inputs and the exact source-file set for this run.
     # The tokenizer library consumes a lazy iterator, so the original files must
     # be revalidated immediately before and after that iterator is consumed.
-    path_inputs = list(data_paths)
+    path_inputs = (
+        [data_paths] if isinstance(data_paths, (str, Path)) else list(data_paths)
+    )
     paths = expand_data_paths(path_inputs)
     if not paths:
         raise FileNotFoundError("No supported dataset files were found.")
