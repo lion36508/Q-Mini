@@ -1201,3 +1201,41 @@ def test_pondernet_rejects_invalid_halt_threshold():
             pass
         else:
             raise AssertionError("Invalid PonderNet halt threshold was accepted")
+
+
+
+def test_zame_scans_reject_incompatible_tensor_and_state_shapes():
+    from qmini_ldl_v5_complete import (
+        chunkwise_symplectic_zame,
+        sequential_symplectic_zame,
+    )
+
+    batch, heads, steps, dk, dv = 2, 1, 5, 8, 6
+    q = torch.randn(batch, heads, steps, dk)
+    k = torch.randn_like(q)
+    v = torch.randn(batch, heads, steps, dv)
+    alpha = torch.full((batch, heads, steps, dk // 2), 0.9)
+    beta = torch.ones(batch, heads, steps)
+    theta = torch.zeros_like(alpha)
+    calls = (
+        lambda: sequential_symplectic_zame(
+            q, k[:, :, :-1], v, alpha, beta, theta
+        ),
+        lambda: sequential_symplectic_zame(
+            q, k, v, alpha[:, :, :, :-1], beta, theta
+        ),
+        lambda: chunkwise_symplectic_zame(
+            q, k, v, alpha, beta, theta,
+            state=torch.zeros(batch, heads, dv, dk + 2),
+        ),
+        lambda: chunkwise_symplectic_zame(
+            q, k, v, alpha, beta, theta, chunk_size=1.5
+        ),
+    )
+    for call in calls:
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid ZAME input contract was accepted")
