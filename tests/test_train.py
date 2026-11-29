@@ -827,15 +827,27 @@ def test_resume_fails_closed_on_numerical_policy_change_and_records_opt_in_migra
     assert saved_policy["autocast_dtype"] in {"off", "float16", "bfloat16"}
     assert checkpoint["resume_contract"]["numerical_policy_migrations"] == []
 
-    # Simulate a checkpoint created under a different AMP policy without
-    # requiring CUDA hardware in CPU CI.
+    # Simulate a checkpoint created on a CUDA FP16 runtime without requiring
+    # CUDA hardware in CPU CI. Keep the saved policy and scaler state consistent.
     altered_policy = dict(saved_policy)
-    altered_policy["autocast_enabled"] = True
-    altered_policy["autocast_dtype"] = (
-        "bfloat16" if saved_policy["autocast_dtype"] != "bfloat16" else "float16"
-    )
-    altered_policy["grad_scaler_enabled"] = altered_policy["autocast_dtype"] == "float16"
+    altered_policy.update({
+        "device_type": "cuda",
+        "device": "cuda",
+        "device_name": "Simulated NVIDIA T4",
+        "device_capability": [7, 5],
+        "autocast_enabled": True,
+        "autocast_dtype": "float16",
+        "grad_scaler_enabled": True,
+        "cuda_runtime_version": "simulated",
+    })
     checkpoint["resume_contract"]["numerical_policy"] = altered_policy
+    checkpoint["scaler"] = {
+        "scale": 65536.0,
+        "growth_factor": 2.0,
+        "backoff_factor": 0.5,
+        "growth_interval": 2000,
+        "_growth_tracker": torch.tensor(0, dtype=torch.int32),
+    }
     torch.save(checkpoint, checkpoint_path)
 
     resume_kwargs = dict(
