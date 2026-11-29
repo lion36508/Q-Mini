@@ -484,3 +484,36 @@ def test_induction_copy_value_projection_receives_training_gradient():
     assert circuit.value_proj.weight.grad.abs().sum() > 0
     assert circuit.key_proj.weight.grad is not None
     assert circuit.key_proj.weight.grad.abs().sum() > 0
+
+
+
+def test_mqar_overwrite_and_parity_benchmark_batch_contracts():
+    from qmini_ldl_v5_complete import (
+        make_mqar_overwrite_batch,
+        make_parity_batch,
+        evaluate_masked_accuracy,
+        QMiniLDLv5,
+    )
+
+    torch.manual_seed(79)
+    mqar_x, mqar_y = make_mqar_overwrite_batch(
+        batch_size=3, n_pairs=4, vocab_size=48
+    )
+    assert mqar_x.shape == (3, 18)
+    assert (mqar_y != -100).sum(dim=1).tolist() == [1, 1, 1]
+    assert torch.all(mqar_y[:, :-1] == -100)
+    parity_x, parity_y = make_parity_batch(
+        batch_size=5, sequence_length=13, vocab_size=48
+    )
+    assert parity_x.shape == parity_y.shape == (5, 13)
+    assert torch.all(parity_y[:, :-1] == -100)
+    assert set(parity_x.unique().tolist()).issubset({2, 3})
+    assert set(parity_y[:, -1].unique().tolist()).issubset({4, 5})
+
+    model = QMiniLDLv5(
+        vocab_size=48, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=3,
+    )
+    result = evaluate_masked_accuracy(model, [(mqar_x, mqar_y), (parity_x, parity_y)])
+    assert result["total"] == 8
+    assert 0.0 <= result["accuracy"] <= 1.0
