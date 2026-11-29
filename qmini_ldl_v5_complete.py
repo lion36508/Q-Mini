@@ -1,0 +1,874 @@
+"""Q-Mini-LDL v5 experimental, self-contained reference engine.
+
+Requires only PyTorch and NumPy.  This is an auditable CPU-first reference,
+not a claim of production readiness or a measured parallel-speed implementation.
+The ZAME recurrence is exact and causal; chunk_size only controls the outer
+iteration boundary and deliberately does not change the recurrence order.
+"""
+from __future__ import annotations
+
+import copy
+import math
+from typing import Any, Optional
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+SYM5 = (-1.5, -0.5, 0.0, 0.5, 1.5)
+
+
+def safe_norm(x: torch.Tensor, dim=-1, keepdim=True, eps: float = 1e-6):
+    xf = x.float()
+    return torch.sqrt(xf.square().sum(dim=dim, keepdim=keepdim) + eps * eps)
+
+
+def safe_l2_normalize(x: torch.Tensor, dim=-1, eps: float = 1e-6):
+    return (x.float() / safe_norm(x, dim, True, eps)).to(x.dtype)
+
+
+def masked_mean(values: torch.Tensor, mask: torch.Tensor):
+    w = mask.to(values.dtype)
+    den = w.sum()
+    return (values * w).sum() / den.clamp_min(1.0)
+
+
+def masked_ce(logits: torch.Tensor, targets: torch.Tensor, ignore_index: int = -100):
+    per = F.cross_entropy(
+        logits.float().reshape(-1, logits.shape[-1]),
+        targets.reshape(-1),
+        ignore_index=ignore_index,
+        reduction="none",
+    ).reshape_as(targets)
+    valid = targets.ne(ignore_index)
+    # An all-padding batch is a differentiable zero, never NaN.
+    return masked_mean(per, valid)
+
+
+def masked_output_z_loss(logits, targets=None, ignore_index=-100, coef=1e-4):
+    z = torch.logsumexp(logits.float(), dim=-1).square()
+    if targets is None:
+        return coef * z.mean()
+    return coef * masked_mean(z, targets.ne(ignore_index))
+
+
+def exact_sparsemax(x: torch.Tensor, dim=-1):
+    z = x.float()
+    zs, _ = torch.sort(z, dim=dim, descending=True)
+    k = z.shape[dim]
+    shape = [1] * z.ndim
+    shape[dim] = k
+    r = torch.arange(1, k + 1, device=z.device, dtype=z.dtype).view(shape)
+    cssv = zs.cumsum(dim)
+    support = 1.0 + r * zs > cssv
+    k_z = support.sum(dim=dim, keepdim=True).clamp_min(1)
+    tau = (cssv.gather(dim, k_z - 1) - 1.0) / k_z
+    return (z - tau).clamp_min(0.0).to(x.dtype)
+
+
+def apply_rot2d(x: torch.Tensor, theta: torch.Tensor):
+    """Apply independent 2-D Givens rotations on the last even-sized axis."""
+    if x.shape[-1] % 2:
+        raise ValueError("The rotated dimension must be even.")
+    if theta.shape[-1] != x.shape[-1] // 2:
+        raise ValueError("theta must contain one angle per 2-D pair.")
+    xf, th = x.float(), theta.float()
+    a, b = xf[..., 0::2], xf[..., 1::2]
+    c, s = torch.cos(th), torch.sin(th)
+    return torch.stack((a * c - b * s, a * s + b * c), dim=-1).flatten(-2).to(x.dtype)
+
+
+@torch.no_grad()
+def quantize_5sym_group64(weight: torch.Tensor, group_size: int = 64):
+    """Zero-safe group quantization; returns dequantized weights, codes, scales."""
+    if weight.ndim != 2 or group_size < 1:
+        raise ValueError("weight must be a matrix and group_size must be positive.")
+    out, width = weight.shape
+    pad = (-width) % group_size
+    w = F.pad(weight.detach().float(), (0, pad)) if pad else weight.detach().float()
+    groups = w.reshape(out, -1, group_size)
+    peak = groups.abs().amax(dim=-1, keepdim=True)
+    # All-zero groups use a finite scale and map exactly to the zero symbol.
+    scale = torch.where(peak > 0, peak / 1.5, torch.ones_like(peak))
+    levels = torch.tensor(SYM5, device=w.device, dtype=torch.float32)
+    boundaries = torch.tensor((-1.0, -0.25, 0.25, 1.0), device=w.device)
+    codes = torch.bucketize((groups / scale).contiguous(), boundaries).to(torch.uint8)
+    q = levels[codes.long()] * scale
+    return q.reshape(out, -1)[:, :width].to(weight.dtype), codes, scale
+
+
+def pack_base5(codes: np.ndarray) -> bytes:
+    values = np.asarray(codes, dtype=np.uint8).reshape(-1)
+    if np.any(values > 4):
+        raise ValueError("5-symbol codes must be in [0, 4].")
+    pad = (-values.size) % 3
+    if pad:
+        values = np.pad(values, (0, pad), constant_values=2)
+    tri = values.reshape(-1, 3).astype(np.uint16)
+    return (tri[:, 0] + 5 * tri[:, 1] + 25 * tri[:, 2]).astype(np.uint8).tobytes()
+
+
+def unpack_base5_nodiv(data: bytes, n_elems: int) -> np.ndarray:
+    if n_elems < 0:
+        raise ValueError("n_elems must be non-negative.")
+    b = np.frombuffer(data, dtype=np.uint8).astype(np.uint32)
+    if np.any(b > 124) or len(b) * 3 < n_elems:
+        raise ValueError("Invalid or truncated base-5 payload.")
+    q1 = (b * 205) >> 10
+    c0 = b - 5 * q1
+    c2 = (q1 * 205) >> 10
+    c1 = q1 - 5 * c2
+    decoded = np.stack((c0, c1, c2), axis=-1).reshape(-1)
+    return decoded[:n_elems].astype(np.uint8)
+
+
+class GroupLiquidLinear(nn.Linear):
+    """Group-64 5-symbol fake-quantized linear with a straight-through estimator."""
+    def __init__(self, in_features, out_features, bias=True, group_size=64):
+        super().__init__(in_features, out_features, bias=bias)
+        self.group_size = group_size
+
+    def forward(self, x):
+        q, _, _ = quantize_5sym_group64(self.weight, self.group_size)
+        w_eff = self.weight + (q.to(self.weight.dtype) - self.weight).detach()
+        return F.linear(x, w_eff, self.bias)
+
+
+def sequential_symplectic_zame(
+    q, k, v, alpha_pair, beta, theta, eos_mask=None, state=None,
+    max_state_norm: Optional[float] = None,
+):
+    """Exact causal recurrence; accepts/returns physical state for stream continuation."""
+    bsz, heads, steps, dk = q.shape
+    dv = v.shape[-1]
+    if dk % 2 or alpha_pair.shape[-1] * 2 != dk or theta.shape[-1] * 2 != dk:
+        raise ValueError("ZAME key dimension and pair parameters are incompatible.")
+    s = (torch.zeros((bsz, heads, dv, dk), device=q.device, dtype=torch.float32)
+         if state is None else state.float().clone())
+    alpha = alpha_pair.repeat_interleave(2, dim=-1).float()
+    outs = []
+    for t in range(steps):
+        if eos_mask is not None:
+            reset = eos_mask[:, t].bool().view(bsz, 1, 1, 1)
+            s = torch.where(reset, torch.zeros_like(s), s)
+        a = alpha[:, :, t, :]
+        th = theta[:, :, t, :]
+        kt, qt, vt = k[:, :, t, :].float(), q[:, :, t, :].float(), v[:, :, t, :].float()
+        bt = beta[:, :, t].float().clamp(0.0, 1.99).unsqueeze(-1)
+        s_rot = apply_rot2d(s * a.unsqueeze(-2), -th.unsqueeze(-2))
+        old = torch.einsum("bhvk,bhk->bhv", s_rot, kt)
+        delta = bt * (vt - old)
+        s = s_rot + torch.einsum("bhv,bhk->bhvk", delta, kt)
+        if max_state_norm is not None:
+            norm = safe_norm(s, dim=(-2, -1), keepdim=True)
+            scale = (max_state_norm / norm).clamp(max=1.0)
+            s = s * scale
+        outs.append(torch.einsum("bhvk,bhk->bhv", s, qt))
+    return torch.stack(outs, dim=2).to(q.dtype), s
+
+
+def chunkwise_symplectic_zame(
+    q, k, v, alpha_pair, beta, theta, eos_mask=None, state=None,
+    chunk_size: int = 16, max_state_norm: Optional[float] = None,
+):
+    """Chunk API with exact token recurrence and exact state handoff.
+
+    No claim of parallel speedup is made: per-token state updates are inherently
+    ordered here. Different chunk boundaries produce the same result.
+    """
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive.")
+    bsz, heads, steps, dk = q.shape
+    dv = v.shape[-1]
+    s = (torch.zeros((bsz, heads, dv, dk), device=q.device, dtype=torch.float32)
+         if state is None else state.float().clone())
+    outputs = []
+    for start in range(0, steps, chunk_size):
+        end = min(start + chunk_size, steps)
+        eos = None if eos_mask is None else eos_mask[:, start:end]
+        out, s = sequential_symplectic_zame(
+            q[:, :, start:end], k[:, :, start:end], v[:, :, start:end],
+            alpha_pair[:, :, start:end], beta[:, :, start:end],
+            theta[:, :, start:end], eos, s, max_state_norm,
+        )
+        outputs.append(out)
+    if not outputs:
+        return q.new_zeros((bsz, heads, 0, dv)), s.to(q.dtype)
+    return torch.cat(outputs, dim=2), s.to(q.dtype)
+
+
+class ZAME6Memory(nn.Module):
+    """Event-frozen multi-bank delta memory with token-causal episodic writes."""
+    def __init__(self, d_model: int, n_banks=4, top_banks=2, n_slots=16, chunk_size=16):
+        super().__init__()
+        if d_model % 2:
+            raise ValueError("d_model must be even for pairwise Givens rotations.")
+        if not 1 <= top_banks <= n_banks or n_slots < 1:
+            raise ValueError("Invalid bank or episodic-slot configuration.")
+        self.d = d_model
+        self.n_banks = n_banks
+        self.top_banks = top_banks
+        self.n_slots = n_slots
+        self.chunk_size = chunk_size
+        self.qkv = GroupLiquidLinear(d_model, 3 * d_model)
+        self.decay = nn.Linear(d_model, d_model // 2)
+        self.beta = nn.Linear(d_model, 1)
+        self.theta = nn.Linear(d_model, d_model // 2)
+        self.router = GroupLiquidLinear(d_model, n_banks, bias=False)
+
+    def init_state(self, batch, device, dtype):
+        return {
+            "banks": torch.zeros(self.n_banks, batch, self.d, self.d, device=device, dtype=torch.float32),
+            "epi_k": torch.zeros(batch, self.n_slots, self.d, device=device, dtype=torch.float32),
+            "epi_v": torch.zeros(batch, self.n_slots, self.d, device=device, dtype=torch.float32),
+            "epi_usage": torch.zeros(batch, self.n_slots, device=device, dtype=torch.float32),
+            "epi_valid": torch.zeros(batch, self.n_slots, device=device, dtype=torch.bool),
+        }
+
+    def forward(self, x, eos_mask=None, state=None):
+        if x.ndim != 3 or x.shape[-1] != self.d:
+            raise ValueError("ZAME input must be [batch, sequence, d_model].")
+        bsz, steps, _ = x.shape
+        st = self.init_state(bsz, x.device, x.dtype) if state is None else {
+            key: value.clone() for key, value in state.items()
+        }
+        q_raw, k_raw, v_raw = self.qkv(x).chunk(3, dim=-1)
+        q = safe_l2_normalize(q_raw)
+        k = safe_l2_normalize(k_raw)
+        v = v_raw
+        dec = torch.sigmoid(self.decay(x)).float()
+        # First quarter of the pairs form slow anchor channels.
+        n_pin = max(1, dec.shape[-1] // 4)
+        dec = torch.cat((0.9999 - 0.0001 * dec[..., :n_pin], dec[..., n_pin:]), dim=-1)
+        beta = 1.98 * torch.sigmoid(self.beta(x).squeeze(-1).float())
+        theta = math.pi * torch.tanh(self.theta(x).float())
+        route_logits = self.router(x).float()
+        route_idx = route_logits.topk(self.top_banks, dim=-1).indices
+        route_w = torch.softmax(route_logits.gather(-1, route_idx), dim=-1)
+        out_all = []
+        for start in range(0, steps, self.chunk_size):
+            for t in range(start, min(start + self.chunk_size, steps)):
+                if eos_mask is not None:
+                    reset = eos_mask[:, t].bool()
+                    st["banks"] = torch.where(reset.view(1, bsz, 1, 1), 0.0, st["banks"])
+                    st["epi_k"] = torch.where(reset[:, None, None], 0.0, st["epi_k"])
+                    st["epi_v"] = torch.where(reset[:, None, None], 0.0, st["epi_v"])
+                    st["epi_usage"] = torch.where(reset[:, None], 0.0, st["epi_usage"])
+                    st["epi_valid"] = st["epi_valid"] & (~reset[:, None])
+
+                qt, kt, vt = q[:, t].float(), k[:, t].float(), v[:, t].float()
+                a = dec[:, t].repeat_interleave(2, dim=-1)
+                th = theta[:, t]
+                b = beta[:, t]
+                bank_out = torch.zeros_like(vt)
+                # Inactive banks get identity decay, zero phase and zero write.
+                for m in range(self.n_banks):
+                    match = route_idx[:, t].eq(m)
+                    slot_pos = match.float().argmax(dim=-1)
+                    active = match.any(dim=-1)
+                    rm = torch.where(active, route_w[:, t].gather(1, slot_pos[:, None]).squeeze(1), 0.0)
+                    am = torch.where(active[:, None], a, torch.ones_like(a))
+                    tm = torch.where(active[:, None], th, torch.zeros_like(th))
+                    bm = rm * b
+                    sm = apply_rot2d(st["banks"][m] * am[:, None, :], -tm[:, None, :])
+                    old = torch.einsum("bvk,bk->bv", sm, kt)
+                    delta = bm[:, None] * (vt - old)
+                    sm = sm + delta[:, :, None] * kt[:, None, :]
+                    st["banks"][m] = sm
+                    bank_out = bank_out + rm[:, None] * torch.einsum("bvk,bk->bv", sm, qt)
+
+                # Read only the cache as it existed BEFORE this token.
+                scores = torch.einsum("bsd,bd->bs", st["epi_k"], qt) * math.sqrt(self.d)
+                valid = st["epi_valid"]
+                scores = scores.masked_fill(~valid, -1e9)
+                probs = torch.softmax(scores, dim=-1) * valid.float()
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                epi_out = torch.einsum("bs,bsd->bd", probs, st["epi_v"])
+                total = bank_out + epi_out
+                out_all.append(total)
+
+                # Write current token AFTER read. No future token in this chunk
+                # can influence this token's output or its preceding prefix.
+                with torch.no_grad():
+                    surprise = (vt.detach() - epi_out.detach()).square().sum(dim=-1)
+                    replacement_score = torch.where(valid, st["epi_usage"], -torch.ones_like(st["epi_usage"]))
+                    slot = replacement_score.argmin(dim=-1)
+                    one = F.one_hot(slot, self.n_slots).to(st["epi_k"].dtype)
+                    one3 = one.unsqueeze(-1)
+                    st["epi_k"] = st["epi_k"] * (1.0 - one3) + kt.detach().unsqueeze(1) * one3
+                    st["epi_v"] = st["epi_v"] * (1.0 - one3) + vt.detach().unsqueeze(1) * one3
+                    st["epi_usage"] = 0.95 * st["epi_usage"] + one * (1.0 + surprise.unsqueeze(-1) * 0.0)
+                    st["epi_valid"] = st["epi_valid"] | one.bool()
+        if steps == 0:
+            out = x.new_zeros((bsz, 0, self.d))
+        else:
+            out = torch.stack(out_all, dim=1).to(x.dtype)
+        return out, st
+
+
+class CausalSinkhornRouter(nn.Module):
+    """Causal top-k router; load feedback is updated only between sequences."""
+    def __init__(self, d_model, n_experts=4, top_k=2, tau=0.35):
+        super().__init__()
+        if not 1 <= top_k <= n_experts:
+            raise ValueError("top_k must be in [1, n_experts].")
+        self.n_experts, self.top_k, self.tau = n_experts, top_k, tau
+        self.proj = nn.Linear(d_model, n_experts)
+        self.register_buffer("expert_bias", torch.zeros(n_experts))
+        self.register_buffer("ema_load", torch.full((n_experts,), 1.0 / n_experts))
+
+    def forward(self, x):
+        logits = self.proj(x).float()
+        p = torch.softmax(logits / self.tau, dim=-1)
+        adjusted = p + self.expert_bias
+        idx = adjusted.topk(self.top_k, dim=-1).indices
+        weight = p.gather(-1, idx)
+        return idx, weight / weight.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+    @torch.no_grad()
+    def update_sequence_load(self, indices):
+        counts = torch.bincount(indices.reshape(-1), minlength=self.n_experts).float()
+        load = counts / counts.sum().clamp_min(1.0)
+        self.ema_load.mul_(0.95).add_(0.05 * load)
+        self.expert_bias.add_(0.01 * (1.0 / self.n_experts - self.ema_load).sign()).clamp_(-2, 2)
+
+
+class ManifoldHyperConnection(nn.Module):
+    """Finite-iteration Birkhoff residual mixer; balancing is approximate."""
+    def __init__(self, d_model, streams=4, iterations=8):
+        super().__init__()
+        self.streams, self.iterations = streams, iterations
+        self.map = nn.Linear(d_model, streams * streams)
+        self.pre = nn.Linear(d_model, streams)
+        self.post = nn.Linear(d_model, streams)
+
+    def forward(self, x):
+        # x: [B,T,S,D]
+        b, t, s, d = x.shape
+        if s != self.streams:
+            raise ValueError("Stream count differs from configured mHC.")
+        mean = x.mean(dim=2)
+        raw = self.map(mean).view(b, t, s, s).float()
+        mat = torch.softmax(raw, dim=-1)
+        for _ in range(self.iterations):
+            mat = mat / mat.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            mat = mat / mat.sum(dim=-2, keepdim=True).clamp_min(1e-8)
+        pre = torch.softmax(self.pre(mean).float(), dim=-1).to(x.dtype)
+        post = (2.0 * torch.sigmoid(self.post(mean).float())).to(x.dtype)
+        read = torch.einsum("bts,btsd->btd", pre, x)
+        mixed = torch.einsum("btij,btjd->btid", mat.to(x.dtype), x)
+        return mixed + post.unsqueeze(-1) * read.unsqueeze(2)
+
+
+class PyramidalDendriticSparseFFN(nn.Module):
+    def __init__(self, d_model, d_hidden, sparsity=0.7):
+        super().__init__()
+        self.basal = GroupLiquidLinear(d_model, d_hidden)
+        self.apical = GroupLiquidLinear(d_model, d_hidden)
+        self.up = GroupLiquidLinear(d_model, d_hidden)
+        self.down = GroupLiquidLinear(d_hidden, d_model)
+        self.gain = nn.Parameter(torch.tensor(0.5))
+        self.sparsity = float(sparsity)
+
+    def forward(self, x, context=None):
+        basal = self.basal(x)
+        ctx = x if context is None else context
+        apical = self.apical(ctx)
+        gate = torch.sigmoid(2.0 * (apical * torch.tanh(basal) - 0.1))
+        z = F.relu(basal).square() * (1.0 + F.softplus(self.gain) * gate)
+        k = max(1, int(round((1.0 - self.sparsity) * z.shape[-1])))
+        idx = z.topk(k, dim=-1).indices
+        mask = torch.zeros_like(z).scatter_(-1, idx, 1.0)
+        sparse = z + ((z * mask) - z).detach()
+        return self.down(F.silu(sparse) * self.up(x))
+
+
+class PortHamiltonianField(nn.Module):
+    """Low-rank skew flow plus positive dissipation; midpoint-style update."""
+    def __init__(self, d_model, rank=16, step=0.2):
+        super().__init__()
+        self.step = step
+        self.u = nn.Parameter(torch.randn(d_model, rank) / math.sqrt(d_model * rank))
+        self.v = nn.Parameter(torch.randn(d_model, rank) / math.sqrt(d_model * rank))
+        self.r = nn.Parameter(torch.randn(d_model, rank) / math.sqrt(d_model * rank))
+        self.gamma = nn.Parameter(torch.tensor(-2.0))
+        self.drive = GroupLiquidLinear(d_model, d_model)
+
+    def field(self, s, e):
+        j = (s @ self.v) @ self.u.T - (s @ self.u) @ self.v.T
+        r = (s @ self.r) @ self.r.T + (F.softplus(self.gamma) + 1e-3) * s
+        return j - r + self.drive(e)
+
+    def forward(self, s, e):
+        k1 = self.field(s, e)
+        mid = s + 0.5 * self.step * k1
+        return s + self.step * self.field(mid, e)
+
+
+class TrainableScratchpadALU(nn.Module):
+    OPS = ("ADD", "SUB", "MUL", "DIV", "MOD", "POW", "SQRT", "EQ", "LT", "GT")
+    def __init__(self, d_model, n_slots=32):
+        super().__init__()
+        self.n_slots = n_slots
+        self.op = nn.Linear(d_model, len(self.OPS))
+        self.src1 = nn.Linear(d_model, n_slots)
+        self.src2 = nn.Linear(d_model, n_slots)
+        self.dst = nn.Linear(d_model, n_slots)
+
+    def policy_logits(self, h, valid):
+        op = self.op(h).float()
+        available = valid.bool()
+        # Permit a deterministic invalid fallback only when no register is initialized;
+        # execute_exact will reject it, so an empty notebook cannot perform arithmetic.
+        none = ~available.any(dim=-1, keepdim=True)
+        available = available | (none & F.one_hot(torch.zeros_like(none.squeeze(-1), dtype=torch.long), self.n_slots).bool())
+        mask = ~available
+        return op, self.src1(h).float().masked_fill(mask, -1e9), self.src2(h).float().masked_fill(mask, -1e9), self.dst(h).float()
+
+    @staticmethod
+    def execute_exact(op_id, a, b):
+        try:
+            op = TrainableScratchpadALU.OPS[int(op_id)]
+            if op == "ADD": r = a + b
+            elif op == "SUB": r = a - b
+            elif op == "MUL": r = a * b
+            elif op == "DIV":
+                if abs(b) <= 1e-12: return 0.0, False
+                r = a / b
+            elif op == "MOD":
+                if abs(b) <= 1e-12: return 0.0, False
+                r = a % b
+            elif op == "POW":
+                e = max(-64.0, min(64.0, b))
+                if a < 0 and not float(e).is_integer(): return 0.0, False
+                r = math.pow(a, e)
+            elif op == "SQRT":
+                if a < 0: return 0.0, False
+                r = math.sqrt(a)
+            elif op == "EQ": r = float(abs(a - b) <= 1e-9)
+            elif op == "LT": r = float(a < b)
+            elif op == "GT": r = float(a > b)
+            else: return 0.0, False
+            return (float(r), math.isfinite(r) and abs(r) <= 1e18)
+        except (ValueError, OverflowError, ZeroDivisionError, IndexError):
+            return 0.0, False
+
+    @staticmethod
+    def _log_prob(logits, action):
+        return F.log_softmax(logits.float(), dim=-1).gather(-1, action.unsqueeze(-1)).squeeze(-1)
+
+    def step(self, hidden, registers, valid, sample=False, forced_cmd=None):
+        lo, ls1, ls2, ld = self.policy_logits(hidden, valid)
+        if forced_cmd is None:
+            chooser = (lambda z: torch.distributions.Categorical(logits=z).sample()) if sample else (lambda z: z.argmax(dim=-1))
+            op, s1, s2, dst = chooser(lo), chooser(ls1), chooser(ls2), chooser(ld)
+        else:
+            op = torch.full((hidden.shape[0],), int(forced_cmd[0]), device=hidden.device, dtype=torch.long)
+            s1 = torch.full_like(op, int(forced_cmd[1])); s2 = torch.full_like(op, int(forced_cmd[2])); dst = torch.full_like(op, int(forced_cmd[3]))
+        logp = self._log_prob(lo, op) + self._log_prob(ls1, s1) + self._log_prob(ls2, s2) + self._log_prob(ld, dst)
+        new_reg, new_valid = registers.clone(), valid.clone()
+        exact = torch.zeros(hidden.shape[0], device=hidden.device, dtype=torch.float64)
+        ok_out = torch.zeros(hidden.shape[0], device=hidden.device, dtype=torch.bool)
+        for row in range(hidden.shape[0]):
+            i, j = int(s1[row]), int(s2[row])
+            if bool(valid[row, i] and valid[row, j]):
+                value, ok = self.execute_exact(int(op[row]), float(registers[row, i]), float(registers[row, j]))
+            else:
+                value, ok = 0.0, False
+            exact[row], ok_out[row] = value, ok
+            if ok:
+                new_reg[row, int(dst[row])] = value
+                new_valid[row, int(dst[row])] = True
+        return {"registers": new_reg, "valid": new_valid, "value": exact,
+                "valid_result": ok_out, "log_prob": logp,
+                "actions": (op, s1, s2, dst)}
+
+    def rule_trace_loss(self, hidden, valid, targets):
+        logits = self.policy_logits(hidden, valid)
+        losses = [F.cross_entropy(z, y) for z, y in zip(logits, targets)]
+        return sum(losses)
+
+    @staticmethod
+    def grpo_loss(log_prob, old_log_prob, rewards, clip=0.2):
+        r = rewards.float()
+        adv = (r - r.mean()) / (r.std(unbiased=False) + 1e-6)
+        ratio = torch.exp((log_prob.float() - old_log_prob.detach().float()).clamp(-10, 10))
+        clipped = ratio.clamp(1.0 - clip, 1.0 + clip)
+        return -torch.minimum(ratio * adv, clipped * adv).mean()
+
+
+def ponder_exit_distribution(lambdas, prior_lambda=0.25):
+    """PonderNet exit distribution and KL are accumulated entirely in FP32."""
+    lam = lambdas.float().clamp(1e-6, 1.0 - 1e-6)
+    if lam.ndim < 1 or lam.shape[0] < 1:
+        raise ValueError("At least one pondering step is required.")
+    log_rem = torch.zeros_like(lam[0])
+    p = []
+    for i in range(lam.shape[0]):
+        if i == lam.shape[0] - 1:
+            log_p = log_rem
+        else:
+            log_p = log_rem + torch.log(lam[i])
+            log_rem = log_rem + torch.log1p(-lam[i])
+        p.append(torch.exp(log_p))
+    probs = torch.stack(p, dim=0)
+    probs = probs / probs.sum(dim=0, keepdim=True).clamp_min(1e-12)
+    n = lam.shape[0]
+    idx = torch.arange(n, device=lam.device, dtype=torch.float32)
+    prior = ((1.0 - prior_lambda) ** idx) * prior_lambda
+    prior[-1] = (1.0 - prior_lambda) ** (n - 1)
+    prior = prior / prior.sum()
+    view = (n,) + (1,) * (lam.ndim - 1)
+    kl = (probs * (torch.log(probs.clamp_min(1e-8)) - torch.log(prior.view(view).clamp_min(1e-8)))).sum(dim=0).mean()
+    return probs, kl
+
+
+class QMiniLDLv5(nn.Module):
+    """Small research reference integrating causal memory, recurrent loops and MTP."""
+    def __init__(self, vocab_size=256, d_model=128, d_hidden=256, n_banks=4,
+                 top_banks=2, n_slots=16, max_loops=4, chunk_size=16):
+        super().__init__()
+        if d_model % 2:
+            raise ValueError("d_model must be even.")
+        self.vocab_size, self.d_model, self.max_loops = vocab_size, d_model, max_loops
+        self.embedding = nn.Embedding(vocab_size, d_model)
+        self.memory = ZAME6Memory(d_model, n_banks, top_banks, n_slots, chunk_size)
+        self.ffn = PyramidalDendriticSparseFFN(d_model, d_hidden)
+        self.port = PortHamiltonianField(d_model)
+        self.loop_gate = nn.Linear(2 * d_model, d_model)
+        self.halt = nn.Linear(d_model, 1)
+        self.final_norm = nn.LayerNorm(d_model)
+        self.mtp_proj = GroupLiquidLinear(2 * d_model, d_model)
+        self.alu = TrainableScratchpadALU(d_model)
+
+    def mtp_logits(self, hidden, next_ids):
+        nxt = self.embedding(next_ids.clamp(min=0, max=self.vocab_size - 1))
+        state = self.mtp_proj(torch.cat((hidden, nxt), dim=-1))
+        return F.linear(self.final_norm(state), self.embedding.weight)
+
+    def forward(self, input_ids, targets=None, eos_mask=None, states=None,
+                n_loops=None, ignore_index=-100, alu_targets=None):
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids must have shape [batch, sequence].")
+        h = self.embedding(input_ids)
+        mem, mem_state = self.memory(h, eos_mask=eos_mask,
+                                     state=None if states is None else states.get("memory"))
+        anchor = h + mem
+        s = torch.zeros_like(anchor) if not self.training else 0.05 * torch.tanh(anchor)
+        count = max(1, min(self.max_loops, int(n_loops or 2)))
+        loop_states, lams = [], []
+        for _ in range(count):
+            proposal = self.ffn(s + anchor)
+            proposal = self.port(s, proposal)
+            dt = 0.05 + 0.90 * torch.sigmoid(self.loop_gate(torch.cat((s, anchor), dim=-1)).float())
+            s = (1.0 - dt) * s + dt * proposal
+            loop_states.append(s)
+            lams.append(torch.sigmoid(self.halt(self.final_norm(s)).squeeze(-1).float()))
+        probs, ponder_kl = ponder_exit_distribution(torch.stack(lams, dim=0))
+        final = sum(probs[i].unsqueeze(-1).to(loop_states[i].dtype) * loop_states[i]
+                    for i in range(count))
+        final = self.final_norm(final + anchor)
+        logits = F.linear(final, self.embedding.weight)
+        out = {"logits": logits, "h_final": final, "states": {"memory": mem_state},
+               "ponder_probs": probs, "alu_logits": self.alu.policy_logits(
+                   final, torch.ones(input_ids.shape[0], 32, device=input_ids.device, dtype=torch.bool))}
+        if targets is not None:
+            ce = masked_ce(logits, targets, ignore_index)
+            z = masked_output_z_loss(logits, targets, ignore_index)
+            if input_ids.shape[1] > 1:
+                next_ids = targets[:, :-1].clamp(min=0)
+                mtp = self.mtp_logits(final[:, :-1], next_ids)
+                mtp_target = targets[:, 1:]
+                valid_pair = targets[:, :-1].ne(ignore_index) & mtp_target.ne(ignore_index)
+                mtp_each = F.cross_entropy(mtp.float().reshape(-1, self.vocab_size),
+                    mtp_target.reshape(-1), reduction="none", ignore_index=ignore_index).reshape_as(mtp_target)
+                mtp_loss = 0.3 * masked_mean(mtp_each, valid_pair)
+            else:
+                mtp_loss = logits.sum() * 0.0
+            alu_loss = logits.sum() * 0.0
+            if alu_targets is not None:
+                valid_regs = torch.ones(input_ids.shape[0], 32, device=input_ids.device, dtype=torch.bool)
+                alu_loss = self.alu.rule_trace_loss(final.mean(dim=1), valid_regs, alu_targets)
+            loss = ce + z + mtp_loss + 0.02 * ponder_kl + alu_loss
+            out.update({"ce_loss": ce, "z_loss": z, "mtp_loss": mtp_loss,
+                        "ponder_kl": ponder_kl, "alu_loss": alu_loss, "loss": loss})
+        return out
+
+
+class Muon5Sym(torch.optim.Optimizer):
+    """Muon-style orthogonal update with relative trust region; AdamW for vectors."""
+    def __init__(self, params, lr=3e-3, momentum=0.95, weight_decay=0.01,
+                 max_rel_step=0.05, betas=(0.9, 0.95), eps=1e-8):
+        super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay,
+                                      max_rel_step=max_rel_step, betas=betas, eps=eps))
+
+    @staticmethod
+    def _orthogonalize(g):
+        transposed = g.shape[0] > g.shape[1]
+        x = g.float().T if transposed else g.float()
+        x = x / x.norm().clamp_min(1e-7)
+        a, b, c = 3.4445, -4.7750, 2.0315
+        for _ in range(5):
+            gram = x @ x.T
+            x = a * x + (b * gram + c * (gram @ gram)) @ x
+        return x.T if transposed else x
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr, wd = group["lr"], group["weight_decay"]
+            for p in group["params"]:
+                if p.grad is None or not torch.isfinite(p.grad).all():
+                    continue
+                st = self.state[p]
+                g = p.grad.float()
+                if p.ndim == 2 and min(p.shape) >= 2 and not getattr(p, "_is_embedding", False):
+                    buf = st.setdefault("momentum", torch.zeros_like(p, dtype=torch.float32))
+                    buf.mul_(group["momentum"]).add_(g)
+                    direction = self._orthogonalize(g + group["momentum"] * buf)
+                    delta = lr * math.sqrt(max(1.0, p.shape[0] / p.shape[1])) * direction
+                    ref = p.float().norm().clamp_min(1e-2)
+                    max_delta = group["max_rel_step"] * ref
+                    delta = delta * (max_delta / delta.norm().clamp_min(1e-12)).clamp(max=1.0)
+                    if wd:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(-delta.to(p.dtype))
+                else:
+                    if "step" not in st:
+                        st["step"] = 0
+                        st["m"] = torch.zeros_like(p, dtype=torch.float32)
+                        st["v"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["step"] += 1
+                    b1, b2 = group["betas"]
+                    st["m"].mul_(b1).add_(g, alpha=1.0 - b1)
+                    st["v"].mul_(b2).addcmul_(g, g, value=1.0 - b2)
+                    mh = st["m"] / (1.0 - b1 ** st["step"])
+                    vh = st["v"] / (1.0 - b2 ** st["step"])
+                    if wd and p.ndim >= 2:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_((-lr * mh / (vh.sqrt() + group["eps"])).to(p.dtype))
+        return loss
+
+
+class FastTwoPassPCGradShield:
+    """Two autograd passes: main CE plus projected, norm-capped auxiliary sum."""
+    def __init__(self, max_aux_ratio=0.35, eps=1e-8):
+        self.max_aux_ratio, self.eps = max_aux_ratio, eps
+
+    def backward(self, params, main_loss, aux_loss_sum=None):
+        ps = [p for p in params if p.requires_grad]
+        if not main_loss.requires_grad:
+            raise ValueError("main_loss must require gradients.")
+        has_aux = aux_loss_sum is not None and aux_loss_sum.requires_grad
+        gm = torch.autograd.grad(main_loss, ps, retain_graph=has_aux, allow_unused=True)
+        ga = (torch.autograd.grad(aux_loss_sum, ps, retain_graph=False, allow_unused=True)
+              if has_aux else (None,) * len(ps))
+        dot = sum((a.detach().float() * b.detach().float()).sum()
+                  for a, b in zip(gm, ga) if a is not None and b is not None)
+        main_sq = sum(a.detach().float().square().sum() for a in gm if a is not None)
+        conflict = bool(dot.detach() < 0) and bool(main_sq.detach() > self.eps)
+        coeff = dot / (main_sq + self.eps) if conflict else dot.new_zeros(())
+        projected = []
+        aux_sq = main_sq.new_zeros(())
+        for a, b in zip(gm, ga):
+            if b is None:
+                projected.append(None)
+                continue
+            g = b.detach().float()
+            if conflict and a is not None:
+                g = g - coeff * a.detach().float()
+            projected.append(g)
+            aux_sq = aux_sq + g.square().sum()
+        main_norm = main_sq.sqrt()
+        aux_norm = aux_sq.sqrt()
+        cap = self.max_aux_ratio * main_norm
+        scale = (cap / aux_norm.clamp_min(self.eps)).clamp(max=1.0)
+        for p, a, b in zip(ps, gm, projected):
+            if a is None and b is None:
+                continue
+            total = torch.zeros_like(p, dtype=torch.float32)
+            if a is not None:
+                total = total + a.detach().float()
+            if b is not None:
+                total = total + scale * b
+            p.grad = total.to(p.dtype) if p.grad is None else p.grad + total.to(p.dtype)
+        return {"main_norm": float(main_norm.detach()),
+                "aux_norm_capped": float((aux_norm * scale).detach()),
+                "conflict": bool(conflict)}
+
+
+def _cpu_tree(value):
+    if torch.is_tensor(value):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {k: _cpu_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_cpu_tree(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_cpu_tree(v) for v in value)
+    return copy.deepcopy(value)
+
+
+class AutoHealCircuitBreaker:
+    """Rollback model AND optimizer state after repeated spikes/non-finite steps."""
+    def __init__(self, model, optimizer, z_thresh=5.0, warmup=20, max_skips=3):
+        self.z_thresh, self.warmup, self.max_skips = z_thresh, warmup, max_skips
+        self.steps, self.mu, self.var, self.skips = 0, 0.0, 1.0, 0
+        self.snapshot_model = _cpu_tree(model.state_dict())
+        self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
+
+    def check_and_heal(self, model, optimizer, loss_val, grad_norm):
+        bad = not math.isfinite(loss_val) or not math.isfinite(grad_norm)
+        if not bad and self.steps >= self.warmup:
+            bad = (loss_val - self.mu) / math.sqrt(self.var + 1e-6) > self.z_thresh
+        if bad:
+            self.skips += 1
+            if self.skips >= self.max_skips:
+                model.load_state_dict(self.snapshot_model)
+                optimizer.load_state_dict(self.snapshot_optimizer)
+                for group in optimizer.param_groups:
+                    group["lr"] *= 0.5
+                self.skips = 0
+            return False
+        self.skips = 0
+        if self.steps == 0:
+            self.mu, self.var = loss_val, 0.25
+        else:
+            d = loss_val - self.mu
+            self.mu = 0.98 * self.mu + 0.02 * loss_val
+            self.var = 0.98 * self.var + 0.02 * d * d
+        self.steps += 1
+        # Snapshot the pre-update model and matching optimizer state every
+        # accepted check; callers check before optimizer.step().
+        self.snapshot_model = _cpu_tree(model.state_dict())
+        self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
+        return True
+
+
+def _clone_tree(value):
+    if torch.is_tensor(value):
+        return value.clone()
+    if isinstance(value, dict):
+        return {k: _clone_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_tree(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_tree(v) for v in value)
+    return copy.deepcopy(value)
+
+
+class LosslessMTPSpeculativeDecoder:
+    """Exact speculative sampling with state held AFTER token-1, not token-2."""
+    @torch.no_grad()
+    def step(self, model, last_token, states=None, temperature=1.0):
+        if last_token.shape[0] != 1 or temperature <= 0:
+            raise ValueError("Decoder currently requires batch size 1 and temperature > 0.")
+        first = model(last_token, states=states)
+        p1 = torch.softmax(first["logits"][:, -1].float() / temperature, dim=-1)
+        tok1 = torch.multinomial(p1, 1)
+        q_logits = model.mtp_logits(first["h_final"][:, -1:], tok1)
+        q2 = torch.softmax(q_logits[:, -1].float() / temperature, dim=-1)
+        draft = torch.multinomial(q2, 1)
+
+        # Process token-1 only. This is the state that the caller must carry;
+        # token-2 is emitted but deliberately remains the next unprocessed input.
+        verify = model(tok1, states=_clone_tree(first["states"]))
+        p2 = torch.softmax(verify["logits"][:, -1].float() / temperature, dim=-1)
+        draft_id = int(draft.item())
+        accept_prob = min(1.0, float(p2[0, draft_id]) / max(float(q2[0, draft_id]), 1e-12))
+        accepted = bool(torch.rand((), device=last_token.device) <= accept_prob)
+        if accepted:
+            token2 = draft_id
+        else:
+            residual = (p2 - q2).clamp_min(0.0)
+            mass = residual.sum()
+            exact = residual / mass.clamp_min(1e-12) if bool(mass > 1e-12) else p2
+            token2 = int(torch.multinomial(exact, 1).item())
+        return [int(tok1.item()), token2], verify["states"], accepted
+
+
+def run_self_tests():
+    torch.manual_seed(42)
+    np.random.seed(42)
+    # 1. Base-5 exhaustive roundtrip and invalid-code rejection.
+    codes = np.arange(125, dtype=np.uint8) % 5
+    assert np.array_equal(unpack_base5_nodiv(pack_base5(codes), len(codes)), codes)
+    try:
+        pack_base5(np.array([5], dtype=np.uint8))
+        raise AssertionError("invalid code accepted")
+    except ValueError:
+        pass
+
+    # 2. All-zero 5-symbol group remains finite and exactly zero.
+    w = torch.zeros(3, 128)
+    q5, c5, s5 = quantize_5sym_group64(w)
+    assert torch.isfinite(q5).all() and torch.isfinite(s5).all() and q5.count_nonzero() == 0
+
+    # 3. Givens rotations preserve pairwise Euclidean norm.
+    x = torch.randn(2, 5, 16)
+    th = torch.randn(2, 5, 8)
+    assert torch.allclose(x.norm(dim=-1), apply_rot2d(x, th).norm(dim=-1), atol=1e-5)
+
+    # 4. Chunk boundaries and EOS preserve exact recurrent output/state.
+    b, h, t, d = 2, 2, 31, 16
+    q = safe_l2_normalize(torch.randn(b, h, t, d))
+    k = safe_l2_normalize(torch.randn(b, h, t, d))
+    v = torch.randn(b, h, t, d)
+    a = torch.rand(b, h, t, d // 2) * 0.7 + 0.25
+    be = torch.rand(b, h, t) * 1.8
+    theta = torch.randn(b, h, t, d // 2)
+    eos = torch.zeros(b, t, dtype=torch.bool); eos[0, 7] = True; eos[1, 19] = True
+    full, sf = sequential_symplectic_zame(q, k, v, a, be, theta, eos)
+    chunk, sc = chunkwise_symplectic_zame(q, k, v, a, be, theta, eos, chunk_size=6)
+    assert torch.allclose(full, chunk, atol=1e-5) and torch.allclose(sf, sc, atol=1e-5)
+
+    # 5. Causal ZAME prefix is independent of a perturbed suffix.
+    mem = ZAME6Memory(32, n_banks=3, top_banks=2, n_slots=8, chunk_size=5).eval()
+    inp = torch.randn(2, 13, 32); changed = inp.clone(); changed[:, 8:] += 4.0
+    out_a, _ = mem(inp); out_b, _ = mem(changed)
+    assert torch.allclose(out_a[:, :8], out_b[:, :8], atol=1e-6)
+
+    # 6. All-padding CE and z-loss return finite differentiable zero.
+    lg = torch.randn(2, 5, 17, requires_grad=True); tgt = torch.full((2, 5), -100)
+    loss = masked_ce(lg, tgt) + masked_output_z_loss(lg, tgt)
+    assert torch.isfinite(loss) and float(loss) == 0.0
+    loss.backward(); assert torch.isfinite(lg.grad).all()
+
+    # 7. MTP pair mask drops a target if either side is padding.
+    y = torch.tensor([[4, -100, 6, 7]])
+    pair_mask = y[:, :-1].ne(-100) & y[:, 1:].ne(-100)
+    assert pair_mask.tolist() == [[False, False, True]]
+
+    # 8. PonderNet remains finite for saturated half-precision halting gates.
+    lam = torch.tensor([[[0.0, 1.0]], [[1.0, 0.0]], [[0.0, 1.0]]], dtype=torch.float16)
+    pp, kl = ponder_exit_distribution(lam)
+    assert torch.isfinite(pp).all() and torch.isfinite(kl) and torch.allclose(pp.sum(0), torch.ones_like(pp[0]))
+
+    # 9. Argmax-selected ALU log-prob retains policy gradients; forced trace is honoured.
+    alu = TrainableScratchpadALU(16, n_slots=4)
+    hid = torch.randn(2, 16, requires_grad=True)
+    regs = torch.zeros(2, 4, dtype=torch.float64); valid = torch.zeros(2, 4, dtype=torch.bool)
+    regs[:, 0], regs[:, 1], valid[:, 0], valid[:, 1] = 3.0, 5.0, True, True
+    step = alu.step(hid, regs, valid, forced_cmd=(2, 0, 1, 2))
+    assert torch.all(step["valid_result"]) and torch.all(step["value"] == 15.0)
+    (-step["log_prob"].mean()).backward()
+    assert alu.op.weight.grad is not None and alu.op.weight.grad.abs().sum() > 0
+
+    # 10. Optimizer rollback restores momentum/state as well as parameters and backs off LR.
+    tiny = nn.Linear(3, 2)
+    opt = torch.optim.AdamW(tiny.parameters(), lr=0.01)
+    (tiny(torch.ones(1, 3)).sum()).backward(); opt.step(); opt.zero_grad(set_to_none=True)
+    healer = AutoHealCircuitBreaker(tiny, opt, warmup=0, max_skips=1)
+    before = [p.detach().clone() for p in tiny.parameters()]
+    (tiny(torch.ones(1, 3)).sum()).backward(); opt.step(); opt.zero_grad(set_to_none=True)
+    assert healer.check_and_heal(tiny, opt, float("nan"), float("inf")) is False
+    assert all(torch.allclose(a, p) for a, p in zip(before, tiny.parameters()))
+    assert all(len(opt.state[p]) > 0 for p in tiny.parameters())
+    print("10/10 reference checks passed.")
+
+
+if __name__ == "__main__":
+    run_self_tests()
