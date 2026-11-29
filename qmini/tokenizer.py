@@ -136,6 +136,9 @@ def train_tokenizer(
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+        # Re-hash the exact source set after tokenizer serialization and
+        # immediately before publishing either output artifact.
+        verify_source_snapshot("before tokenizer artifact publication")
         os.replace(temporary, target)
         os.replace(manifest_temporary, manifest_path)
     finally:
