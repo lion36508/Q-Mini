@@ -1362,6 +1362,8 @@ class QMiniLDLv5(nn.Module):
                 early_exit=False, halt_threshold=0.99):
         if input_ids.ndim != 2 or input_ids.shape[0] < 1 or input_ids.shape[1] < 1:
             raise ValueError("input_ids must have non-empty shape [batch, sequence].")
+        if states is not None and not isinstance(states, Mapping):
+            raise ValueError("states must be a mapping of named recurrent states.")
         if targets is not None:
             targets = torch.as_tensor(targets, device=input_ids.device, dtype=torch.long)
             if targets.shape != input_ids.shape:
@@ -1471,6 +1473,10 @@ class QMiniLDLv5(nn.Module):
         alu_result = None
         previous_alu_registers = states.get("alu_registers") if states is not None else None
         previous_alu_valid = states.get("alu_valid") if states is not None else None
+        if (previous_alu_registers is None) != (previous_alu_valid is None):
+            raise ValueError("Persistent ALU state must include both registers and valid mask.")
+        if (alu_registers is None) != (alu_valid is None):
+            raise ValueError("Explicit ALU input must provide both registers and valid mask.")
         registers = alu_registers if alu_registers is not None else previous_alu_registers
         register_valid = alu_valid if alu_valid is not None else previous_alu_valid
         if registers is None:
