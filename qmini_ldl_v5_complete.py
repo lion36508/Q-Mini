@@ -341,6 +341,8 @@ def load_qma_v2(path: str | Path):
                 raise ValueError(f"Invalid q5 metadata for {name}.")
             out_dim, in_dim = shape
             groups_per_row = math.ceil(in_dim / group)
+            if int(entry.get("groups_per_row", -1)) != groups_per_row:
+                raise ValueError(f"Q5 groups-per-row metadata mismatch for {name}.")
             n_codes = int(entry["n_codes"])
             n_scales = int(entry["n_scales"])
             if n_codes != out_dim * in_dim or n_scales != out_dim * groups_per_row:
@@ -396,9 +398,19 @@ def load_qma_v2(path: str | Path):
 
 
 def load_qma_into_model(model: nn.Module, path: str | Path, strict: bool = True):
-    """Load QMA6 tensors into a model, casting each tensor to its destination dtype."""
+    """Load QMA6 tensors into a model, validating quantized module architecture."""
     header, state, tokenizer = load_qma_v2(path)
     expected = model.state_dict()
+    target_quantized = _quantized_module_weights(model)
+    archive_quantized = {
+        entry["name"]: int(entry["group_size"])
+        for entry in header.get("tensors", [])
+        if entry.get("kind") == "q5_g64_csd6"
+    }
+    if target_quantized != archive_quantized:
+        raise ValueError(
+            "QMA6 quantized layer names/group sizes do not match the target model."
+        )
     if strict and set(expected) != set(state):
         missing = sorted(set(expected) - set(state))
         extra = sorted(set(state) - set(expected))
