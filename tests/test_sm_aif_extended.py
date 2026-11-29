@@ -89,7 +89,7 @@ def test_metriplectic_rejects_degenerate_gradients_and_bad_tolerances():
     factor = torch.ones(2, 1, dtype=torch.float64)
     with pytest.raises(ValueError, match="degenerate"):
         build_metriplectic_operators(grad, torch.zeros_like(grad), skew, factor)
-    with pytest.raises(ValueError, match="finite and non-negative"):
+    with pytest.raises(ValueError, match="finite non-negative"):
         build_metriplectic_operators(grad, grad.flip(0), skew, factor, eps=float("nan"))
 
 
