@@ -1,6 +1,7 @@
 """Six-contract pre-flight auditor for causal language models."""
 from __future__ import annotations
 
+import inspect
 import math
 from typing import Any
 
@@ -56,10 +57,25 @@ class PreFlightAuditor:
         if targets is None:
             output = self.model(input_ids)
         else:
+            # Decide from the callable signature instead of catching TypeError:
+            # an internal TypeError raised by model.forward is a real model bug
+            # and must not be hidden by silently retrying a different call.
             try:
-                output = self.model(input_ids, targets=targets)
-            except TypeError:
-                output = self.model(input_ids)
+                signature = inspect.signature(self.model.forward)
+                accepts_targets = (
+                    "targets" in signature.parameters
+                    or any(
+                        parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in signature.parameters.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                accepts_targets = False
+            output = (
+                self.model(input_ids, targets=targets)
+                if accepts_targets
+                else self.model(input_ids)
+            )
 
         if isinstance(output, torch.Tensor):
             logits = output
