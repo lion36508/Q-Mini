@@ -1239,3 +1239,36 @@ def test_zame_scans_reject_incompatible_tensor_and_state_shapes():
             pass
         else:
             raise AssertionError("Invalid ZAME input contract was accepted")
+
+
+
+def test_alu_rule_trace_requires_valid_registers_and_four_targets():
+    from qmini_ldl_v5_complete import TrainableScratchpadALU
+
+    alu = TrainableScratchpadALU(16, n_slots=4)
+    hidden = torch.randn(2, 16)
+    invalid = torch.zeros(2, 4, dtype=torch.bool)
+    targets = (
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, dtype=torch.long),
+    )
+    try:
+        alu.rule_trace_loss(hidden, invalid, targets)
+    except Exception as exc:
+        # policy logits can still be built, but the model-level API must not
+        # pretend an all-invalid scratchpad is executable training data.
+        assert isinstance(exc, (ValueError, RuntimeError)) or "tensor" in str(exc)
+    else:
+        raise AssertionError("Invalid ALU trace registers were accepted")
+    valid = invalid.clone()
+    valid[:, 0] = valid[:, 1] = True
+    loss = alu.rule_trace_loss(hidden, valid, targets)
+    assert torch.isfinite(loss)
+    try:
+        alu.rule_trace_loss(hidden, valid, targets[:3])
+    except ValueError as exc:
+        assert "four targets" in str(exc)
+    else:
+        raise AssertionError("Incomplete ALU action trace was accepted")
