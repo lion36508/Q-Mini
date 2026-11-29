@@ -62,7 +62,7 @@ def test_decimal_and_scientific_math_remain_exact_as_rationals():
     result = ExactALU().execute("ADD", values[0].value, values[1].value)
     assert result.exact is True
     assert result.value == Fraction(3, 10)
-    assert result.formatted == "3/10"
+    assert result.formatted == "0.3"
 
 
 def test_alu_handles_fifteen_digit_multi_step_integer_math_exactly():
@@ -164,3 +164,12 @@ def test_explicit_operation_is_required_and_parser_only_extracts_lexical_candida
     assert bound.numbers[0].right_context
     assert bound.numbers[1].left_context
     assert ExactALU().execute("MUL", bound.get("R0"), bound.get("R1")).value == 36
+
+
+def test_exact_formatter_uses_finite_decimal_when_available_and_fraction_otherwise():
+    alu = ExactALU()
+    finite = alu.execute("DIV", 1, 40)
+    repeating = alu.execute("DIV", 1, 3)
+
+    assert finite.formatted == "0.025"
+    assert repeating.formatted == "1/3"
