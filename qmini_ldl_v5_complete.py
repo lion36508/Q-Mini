@@ -232,18 +232,25 @@ def save_qma_v2(
     config: Optional[dict[str, Any]] = None,
     tokenizer_bytes: bytes = b"",
 ) -> dict[str, Any]:
-    """Write a CRC32-checked QMA6 archive with Base-5 codes and 6-bit CSD scales."""
+    """Write a CRC32-checked QMA6 archive with Base-5 codes and 6-bit log-dyadic scales."""
     if not isinstance(model, nn.Module):
         raise TypeError("save_qma_v2 expects a torch.nn.Module.")
+    if not isinstance(config, (dict, type(None))):
+        raise TypeError("QMA6 config must be a dictionary or None.")
+    if not isinstance(tokenizer_bytes, (bytes, bytearray, memoryview)):
+        raise TypeError("tokenizer_bytes must be a bytes-like object.")
+    tokenizer_payload = bytes(tokenizer_bytes)
     quantized_names = _quantized_module_weights(model)
     state = model.state_dict()
-    body_parts = [bytes(tokenizer_bytes)]
+    body_parts = [tokenizer_payload]
     tensor_meta = []
     q5_params = 0
     q5_payload_bytes = 0
 
     for name, tensor in state.items():
         cpu = tensor.detach().cpu()
+        if cpu.is_floating_point() and not torch.isfinite(cpu).all():
+            raise ValueError(f"Cannot export non-finite tensor {name} to QMA6.")
         if name in quantized_names and cpu.ndim == 2:
             group = quantized_names[name]
             q_deq, codes, scales = quantize_5sym_group64(cpu, group_size=group)
@@ -263,7 +270,7 @@ def save_qma_v2(
             tensor_meta.append({
                 "name": name,
                 "shape": list(cpu.shape),
-                "kind": "q5_g64_csd6",
+                "kind": "q5_g64_ld6",
                 "group_size": int(group),
                 "groups_per_row": n_groups_per_row,
                 "n_scales": int(scale_codes.size),
@@ -272,7 +279,10 @@ def save_qma_v2(
                 "scale_byte_len": len(scale_blob),
             })
         elif cpu.is_floating_point():
-            raw = cpu.to(torch.float16).numpy().tobytes()
+            converted = cpu.to(torch.float16)
+            if not torch.isfinite(converted).all():
+                raise ValueError(f"Tensor {name} overflows FP16 during QMA6 export.")
+            raw = converted.numpy().tobytes()
             body_parts.append(raw)
             tensor_meta.append({
                 "name": name, "shape": list(cpu.shape), "kind": "fp16",
@@ -296,18 +306,26 @@ def save_qma_v2(
         "format": "qmini-ldl-5sym-v2",
         "config": config or {},
         "compressed": compressed,
-        "tokenizer_byte_len": len(tokenizer_bytes),
+        "tokenizer_byte_len": len(tokenizer_payload),
         "tensors": tensor_meta,
     }
     header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("wb") as stream:
-        stream.write(b"QMA6")
-        stream.write(struct.pack("<I", len(header_bytes)))
-        stream.write(header_bytes)
-        stream.write(struct.pack("<I", crc))
-        stream.write(payload)
+    temporary = destination.with_name(destination.name + ".tmp")
+    try:
+        with temporary.open("wb") as stream:
+            stream.write(b"QMA6")
+            stream.write(struct.pack("<I", len(header_bytes)))
+            stream.write(header_bytes)
+            stream.write(struct.pack("<I", crc))
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     q5_bpp = (8.0 * q5_payload_bytes / q5_params) if q5_params else 0.0
     return {
         "file_bytes": destination.stat().st_size,
@@ -338,21 +356,32 @@ def load_qma_v2(path: str | Path):
     if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
         raise ValueError("QMA6 CRC32 checksum mismatch.")
 
+    if not isinstance(header.get("config", {}), dict):
+        raise ValueError("QMA6 config metadata must be a dictionary.")
     tokenizer_len = int(header.get("tokenizer_byte_len", 0))
     if tokenizer_len < 0 or tokenizer_len > len(body):
         raise ValueError("Invalid tokenizer byte length in QMA6 archive.")
     tokenizer = body[:tokenizer_len]
     cursor = tokenizer_len
     state = {}
+    seen_names = set()
     symbol_lut = torch.tensor(SYM5, dtype=torch.float32)
+    entries = header.get("tensors", [])
+    if not isinstance(entries, list):
+        raise ValueError("QMA6 tensor metadata must be a list.")
 
-    for entry in header.get("tensors", []):
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise ValueError("Malformed QMA6 tensor metadata entry.")
         name = entry["name"]
+        if not name or name in seen_names:
+            raise ValueError(f"Empty or duplicate QMA6 tensor name {name!r}.")
+        seen_names.add(name)
         shape = tuple(int(v) for v in entry["shape"])
         if any(v < 0 for v in shape):
             raise ValueError(f"Invalid tensor shape for {name}.")
         kind = entry["kind"]
-        if kind == "q5_g64_csd6":
+        if kind == "q5_g64_ld6":
             group = int(entry["group_size"])
             if group < 1 or len(shape) != 2:
                 raise ValueError(f"Invalid q5 metadata for {name}.")
@@ -422,7 +451,7 @@ def load_qma_into_model(model: nn.Module, path: str | Path, strict: bool = True)
     archive_quantized = {
         entry["name"]: int(entry["group_size"])
         for entry in header.get("tensors", [])
-        if entry.get("kind") == "q5_g64_csd6"
+        if entry.get("kind") == "q5_g64_ld6"
     }
     if target_quantized != archive_quantized:
         raise ValueError(
