@@ -1653,7 +1653,10 @@ def train_one_batch(
         "updated": bool(should_step),
     }
     if return_states:
-        metrics["states"] = _detach_tree(output.get("states"))
+        # A rejected/non-finite update must not advance the caller's recurrent
+        # stream state. Preserve the previous accepted state instead.
+        state_to_return = output.get("states") if should_step else extra.get("states")
+        metrics["states"] = _detach_tree(state_to_return)
     return metrics
 
 
