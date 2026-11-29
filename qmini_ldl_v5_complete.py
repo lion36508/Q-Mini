@@ -10,6 +10,8 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
+import random
 import struct
 import zlib
 from pathlib import Path
@@ -1710,6 +1712,37 @@ class AutoHealCircuitBreaker:
         self.snapshot_model = _cpu_tree(model.state_dict())
         self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
 
+    def state_dict(self):
+        return {
+            "z_thresh": self.z_thresh,
+            "warmup": self.warmup,
+            "max_skips": self.max_skips,
+            "steps": self.steps,
+            "mu": self.mu,
+            "var": self.var,
+            "skips": self.skips,
+            "snapshot_model": _cpu_tree(self.snapshot_model),
+            "snapshot_optimizer": _cpu_tree(self.snapshot_optimizer),
+        }
+
+    def load_state_dict(self, state):
+        required = {
+            "z_thresh", "warmup", "max_skips", "steps", "mu", "var", "skips",
+            "snapshot_model", "snapshot_optimizer",
+        }
+        missing = required.difference(state)
+        if missing:
+            raise ValueError(f"Incomplete circuit-breaker checkpoint: {sorted(missing)}")
+        self.z_thresh = float(state["z_thresh"])
+        self.warmup = int(state["warmup"])
+        self.max_skips = int(state["max_skips"])
+        self.steps = int(state["steps"])
+        self.mu = float(state["mu"])
+        self.var = float(state["var"])
+        self.skips = int(state["skips"])
+        self.snapshot_model = _cpu_tree(state["snapshot_model"])
+        self.snapshot_optimizer = _cpu_tree(state["snapshot_optimizer"])
+
     def check_and_heal(self, model, optimizer, loss_val, grad_norm):
         bad = not math.isfinite(loss_val) or not math.isfinite(grad_norm)
         if not bad and self.steps >= self.warmup:
@@ -1736,6 +1769,123 @@ class AutoHealCircuitBreaker:
         self.snapshot_model = _cpu_tree(model.state_dict())
         self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
         return True
+
+
+
+LDL_CHECKPOINT_VERSION = 1
+
+
+def save_ldl_checkpoint(
+    path: str | Path,
+    model: nn.Module,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    scheduler: Optional[Any] = None,
+    healer: Optional[AutoHealCircuitBreaker] = None,
+    step: int = 0,
+    metadata: Optional[dict[str, Any]] = None,
+):
+    """Atomically save all training state required for deterministic resumption."""
+    if step < 0:
+        raise ValueError("Checkpoint step must be non-negative.")
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": "qmini-ldl-training-checkpoint",
+        "version": LDL_CHECKPOINT_VERSION,
+        "step": int(step),
+        "model": _cpu_tree(model.state_dict()),
+        "optimizer": None if optimizer is None else _cpu_tree(optimizer.state_dict()),
+        "scheduler": None if scheduler is None else _cpu_tree(scheduler.state_dict()),
+        "healer": None if healer is None else healer.state_dict(),
+        "metadata": copy.deepcopy(metadata or {}),
+        "rng": {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch_cpu": torch.get_rng_state().cpu(),
+            "torch_cuda": (
+                [state.cpu() for state in torch.cuda.get_rng_state_all()]
+                if torch.cuda.is_available() else None
+            ),
+        },
+    }
+    temporary = destination.with_name(destination.name + ".tmp")
+    try:
+        with temporary.open("wb") as stream:
+            torch.save(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return {
+        "path": str(destination),
+        "bytes": destination.stat().st_size,
+        "step": int(step),
+        "optimizer_saved": optimizer is not None,
+        "scheduler_saved": scheduler is not None,
+        "healer_saved": healer is not None,
+    }
+
+
+def load_ldl_checkpoint(
+    path: str | Path,
+    model: nn.Module,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    scheduler: Optional[Any] = None,
+    healer: Optional[AutoHealCircuitBreaker] = None,
+    strict: bool = True,
+    restore_rng: bool = True,
+):
+    """Restore model/training states and optionally restore all RNG streams."""
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    try:
+        payload = torch.load(source, map_location="cpu", weights_only=False)
+    except (OSError, RuntimeError, EOFError, ValueError) as exc:
+        raise ValueError("Unable to read LDL training checkpoint.") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("LDL checkpoint root must be a dictionary.")
+    if payload.get("format") != "qmini-ldl-training-checkpoint":
+        raise ValueError("Unsupported LDL checkpoint format.")
+    if int(payload.get("version", -1)) != LDL_CHECKPOINT_VERSION:
+        raise ValueError("Unsupported LDL checkpoint version.")
+    if "model" not in payload or "step" not in payload:
+        raise ValueError("LDL checkpoint is missing model or step data.")
+    step = int(payload["step"])
+    if step < 0:
+        raise ValueError("LDL checkpoint step is invalid.")
+
+    model.load_state_dict(payload["model"], strict=strict)
+    if optimizer is not None:
+        if payload.get("optimizer") is None:
+            raise ValueError("Checkpoint does not contain optimizer state.")
+        optimizer.load_state_dict(payload["optimizer"])
+    if scheduler is not None:
+        if payload.get("scheduler") is None:
+            raise ValueError("Checkpoint does not contain scheduler state.")
+        scheduler.load_state_dict(payload["scheduler"])
+    if healer is not None:
+        if payload.get("healer") is None:
+            raise ValueError("Checkpoint does not contain circuit-breaker state.")
+        healer.load_state_dict(payload["healer"])
+
+    if restore_rng:
+        rng = payload.get("rng")
+        if not isinstance(rng, dict):
+            raise ValueError("Checkpoint is missing RNG states.")
+        random.setstate(rng["python"])
+        np.random.set_state(rng["numpy"])
+        torch.set_rng_state(rng["torch_cpu"].cpu())
+        if torch.cuda.is_available() and rng.get("torch_cuda") is not None:
+            torch.cuda.set_rng_state_all(rng["torch_cuda"])
+    return {
+        "step": step,
+        "metadata": copy.deepcopy(payload.get("metadata") or {}),
+        "format": payload["format"],
+        "version": payload["version"],
+    }
 
 
 def _clone_tree(value):
