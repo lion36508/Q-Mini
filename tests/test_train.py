@@ -803,3 +803,60 @@ def test_finetuning_rejects_legacy_q2_version_packed_source(
             eval_every=1, save_every=1, eval_batches=1,
             init_from=source_dir / "model.qmini.npz",
         )
+
+
+
+def test_resume_fails_closed_on_numerical_policy_change_and_records_opt_in_migration(
+    tiny_config, tmp_path
+):
+    train_bin = tmp_path / "policy-train.bin"
+    valid_bin = tmp_path / "policy-valid.bin"
+    _write_stream(train_bin, tiny_config.vocab_size, 256, 8801)
+    _write_stream(valid_bin, tiny_config.vocab_size, 256, 8802)
+    run = tmp_path / "policy-run"
+
+    train_model(
+        tiny_config, train_bin, valid_bin, run,
+        steps=1, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+    )
+    checkpoint_path = run / "latest.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    saved_policy = dict(checkpoint["resume_contract"]["numerical_policy"])
+    assert saved_policy["device_type"] in {"cpu", "cuda"}
+    assert saved_policy["autocast_dtype"] in {"off", "float16", "bfloat16"}
+    assert checkpoint["resume_contract"]["numerical_policy_migrations"] == []
+
+    # Simulate a checkpoint created under a different AMP policy without
+    # requiring CUDA hardware in CPU CI.
+    altered_policy = dict(saved_policy)
+    altered_policy["autocast_enabled"] = True
+    altered_policy["autocast_dtype"] = (
+        "bfloat16" if saved_policy["autocast_dtype"] != "bfloat16" else "float16"
+    )
+    altered_policy["grad_scaler_enabled"] = altered_policy["autocast_dtype"] == "float16"
+    checkpoint["resume_contract"]["numerical_policy"] = altered_policy
+    torch.save(checkpoint, checkpoint_path)
+
+    resume_kwargs = dict(
+        steps=2, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+        resume=True, extend_schedule=True,
+    )
+    with pytest.raises(ValueError, match="Resume numerical policy mismatch"):
+        train_model(tiny_config, train_bin, valid_bin, run, **resume_kwargs)
+
+    train_model(
+        tiny_config, train_bin, valid_bin, run,
+        **resume_kwargs,
+        allow_numerical_policy_migration=True,
+    )
+    migrated = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    history = migrated["resume_contract"]["numerical_policy_migrations"]
+    assert len(history) == 1
+    assert history[0]["step"] == 1
+    assert history[0]["from"] == altered_policy
+    assert history[0]["to"] == saved_policy
+    manifest = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    assert manifest["numerical_policy"] == saved_policy
+    assert manifest["numerical_policy_migrations"] == history
