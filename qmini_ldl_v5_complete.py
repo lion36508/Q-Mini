@@ -248,11 +248,13 @@ class ZAME6Memory(nn.Module):
         route_idx = route_logits.topk(self.top_banks, dim=-1).indices
         route_w = torch.softmax(route_logits.gather(-1, route_idx), dim=-1)
         out_all = []
+        bank_states = list(st["banks"].unbind(0))
         for start in range(0, steps, self.chunk_size):
             for t in range(start, min(start + self.chunk_size, steps)):
                 if eos_mask is not None:
                     reset = eos_mask[:, t].bool()
-                    st["banks"] = torch.where(reset.view(1, bsz, 1, 1), 0.0, st["banks"])
+                    bank_states = [torch.where(reset.view(bsz, 1, 1), 0.0, bank)
+                                   for bank in bank_states]
                     st["epi_k"] = torch.where(reset[:, None, None], 0.0, st["epi_k"])
                     st["epi_v"] = torch.where(reset[:, None, None], 0.0, st["epi_v"])
                     st["epi_usage"] = torch.where(reset[:, None], 0.0, st["epi_usage"])
@@ -272,11 +274,11 @@ class ZAME6Memory(nn.Module):
                     am = torch.where(active[:, None], a, torch.ones_like(a))
                     tm = torch.where(active[:, None], th, torch.zeros_like(th))
                     bm = rm * b
-                    sm = apply_rot2d(st["banks"][m] * am[:, None, :], -tm[:, None, :])
+                    sm = apply_rot2d(bank_states[m] * am[:, None, :], -tm[:, None, :])
                     old = torch.einsum("bvk,bk->bv", sm, kt)
                     delta = bm[:, None] * (vt - old)
                     sm = sm + delta[:, :, None] * kt[:, None, :]
-                    st["banks"][m] = sm
+                    bank_states[m] = sm
                     bank_out = bank_out + rm[:, None] * torch.einsum("bvk,bk->bv", sm, qt)
 
                 # Read only the cache as it existed BEFORE this token.
@@ -301,6 +303,7 @@ class ZAME6Memory(nn.Module):
                     st["epi_v"] = st["epi_v"] * (1.0 - one3) + vt.detach().unsqueeze(1) * one3
                     st["epi_usage"] = 0.95 * st["epi_usage"] + one * (1.0 + surprise.unsqueeze(-1) * 0.0)
                     st["epi_valid"] = st["epi_valid"] | one.bool()
+        st["banks"] = torch.stack(bank_states, dim=0)
         if steps == 0:
             out = x.new_zeros((bsz, 0, self.d))
         else:
@@ -567,6 +570,17 @@ class QMiniLDLv5(nn.Module):
             loop_states.append(s)
             lams.append(torch.sigmoid(self.halt(self.final_norm(s)).squeeze(-1).float()))
         probs, ponder_kl = ponder_exit_distribution(torch.stack(lams, dim=0))
+        if targets is not None:
+            n = probs.shape[0]
+            prior_idx = torch.arange(n, device=probs.device, dtype=torch.float32)
+            prior = ((1.0 - 0.25) ** prior_idx) * 0.25
+            prior[-1] = (1.0 - 0.25) ** (n - 1)
+            prior = prior / prior.sum()
+            kl_by_token = (probs * (
+                torch.log(probs.clamp_min(1e-8))
+                - torch.log(prior.view((n,) + (1,) * (probs.ndim - 1)).clamp_min(1e-8))
+            )).sum(dim=0)
+            ponder_kl = masked_mean(kl_by_token, targets.ne(ignore_index))
         final = sum(probs[i].unsqueeze(-1).to(loop_states[i].dtype) * loop_states[i]
                     for i in range(count))
         final = self.final_norm(final + anchor)
@@ -666,9 +680,13 @@ class FastTwoPassPCGradShield:
         gm = torch.autograd.grad(main_loss, ps, retain_graph=has_aux, allow_unused=True)
         ga = (torch.autograd.grad(aux_loss_sum, ps, retain_graph=False, allow_unused=True)
               if has_aux else (None,) * len(ps))
-        dot = sum((a.detach().float() * b.detach().float()).sum()
-                  for a, b in zip(gm, ga) if a is not None and b is not None)
-        main_sq = sum(a.detach().float().square().sum() for a in gm if a is not None)
+        dot = torch.zeros((), device=main_loss.device, dtype=torch.float32)
+        main_sq = torch.zeros((), device=main_loss.device, dtype=torch.float32)
+        for a, b in zip(gm, ga):
+            if a is not None and b is not None:
+                dot = dot + (a.detach().float() * b.detach().float()).sum()
+            if a is not None:
+                main_sq = main_sq + a.detach().float().square().sum()
         conflict = bool(dot.detach() < 0) and bool(main_sq.detach() > self.eps)
         coeff = dot / (main_sq + self.eps) if conflict else dot.new_zeros(())
         projected = []
