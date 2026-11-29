@@ -279,6 +279,10 @@ def test_integrated_alu_grpo_loss_is_trainable():
     result["loss"].backward()
     assert model.alu.op.weight.grad is not None
     assert model.alu.op.weight.grad.abs().sum() > 0
+    assert model.alu_fuse.weight.grad is not None
+    assert model.alu_fuse.weight.grad.abs().sum() > 0
+    assert model.alu.num_encoder.projection.weight.grad is not None
+    assert model.alu.num_encoder.projection.weight.grad.abs().sum() > 0
 
 
 
