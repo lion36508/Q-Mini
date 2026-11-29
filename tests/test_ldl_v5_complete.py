@@ -984,6 +984,14 @@ def test_model_wide_fisher_sleep_consolidates_named_5sym_weights():
     assert not torch.equal(original_weight, model[0].weight)
     assert torch.equal(original_bias, model[0].bias)
     assert torch.isfinite(model[0].weight).all()
+    try:
+        consolidator.sleep_consolidate(
+            model, {"0.bias": torch.ones_like(model[0].bias)}
+        )
+    except ValueError as exc:
+        assert "non-quantized or unknown" in str(exc)
+    else:
+        raise AssertionError("Unknown Fisher sleep parameter name was silently ignored")
 
 
 
