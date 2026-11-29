@@ -24,6 +24,10 @@ DEFAULT_SQRT_PRECISION = 34
 # and Indian grouping (12,34,567). A comma is treated as a grouping separator
 # only when every group has a valid width; malformed forms are not consumed as
 # one number and remain visible as separate lexical fragments.
+_AMBIGUOUS_COMMA_DECIMAL_PATTERN = re.compile(
+    r"(?<![\\w.,])[+\\-−]?\\d{1,3},\\d{1,2}(?![\\d,])"
+)
+
 _NUMBER_PATTERN = re.compile(
     r"(?<![\w.])"
     r"(?P<sign>[+\-−]?)"
@@ -301,6 +305,13 @@ class TextALUNumberBridge:
         if len(prompt) > self.max_prompt_chars:
             raise NumberParseError(
                 f"Prompt exceeds the {self.max_prompt_chars}-character safety limit."
+            )
+
+        ambiguous_comma = _AMBIGUOUS_COMMA_DECIMAL_PATTERN.search(prompt)
+        if ambiguous_comma is not None:
+            raise NumberParseError(
+                "Comma-decimal notation is ambiguous. Use a dot decimal (for example "
+                "'1.23') or a valid grouped integer (for example '1,234')."
             )
 
         occurrences: list[ParsedNumber] = []
