@@ -1024,8 +1024,16 @@ class TrainableScratchpadALU(nn.Module):
                 "actions": (op, s1, s2, dst)}
 
     def rule_trace_loss(self, hidden, valid, targets):
+        if not isinstance(targets, (tuple, list)) or len(targets) != 4:
+            raise ValueError("ALU rule trace requires four targets: op, src1, src2 and dst.")
         logits = self.policy_logits(hidden, valid)
-        losses = [F.cross_entropy(z, y) for z, y in zip(logits, targets)]
+        losses = []
+        expected_shape = logits[0].shape[:-1]
+        for name, score, target in zip(("op", "src1", "src2", "dst"), logits, targets):
+            target = torch.as_tensor(target, device=score.device, dtype=torch.long)
+            if target.shape != expected_shape:
+                raise ValueError(f"ALU {name} targets must have shape {expected_shape}.")
+            losses.append(F.cross_entropy(score.reshape(-1, score.shape[-1]), target.reshape(-1)))
         return sum(losses)
 
     @staticmethod
@@ -1443,8 +1451,11 @@ class QMiniLDLv5(nn.Module):
             alu_loss = logits.sum() * 0.0
             grpo_loss = logits.sum() * 0.0
             if alu_targets is not None:
-                trace_valid = register_valid if alu_valid is not None or previous_alu_valid is not None else torch.ones_like(register_valid)
-                alu_loss = self.alu.rule_trace_loss(alu_hidden, trace_valid, alu_targets)
+                if not bool(register_valid.any()):
+                    raise ValueError("ALU rule-trace supervision requires initialized registers.")
+                alu_loss = self.alu.rule_trace_loss(
+                    alu_hidden, register_valid, alu_targets
+                )
             if alu_rewards is not None:
                 if alu_result is None or alu_old_log_prob is None:
                     raise ValueError("GRPO rewards require run_alu=True and alu_old_log_prob.")
