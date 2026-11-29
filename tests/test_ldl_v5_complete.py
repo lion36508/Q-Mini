@@ -207,9 +207,9 @@ def test_sheaf_energy_is_non_increasing():
     torch.manual_seed(31)
     sheaf = CellularSheafConsistency(d_model=32, d_edge=16, n_steps=1)
     streams = torch.randn(2, 5, 4, 32)
-    refined, energy_before = sheaf(streams)
-    _, energy_after = sheaf(refined)
-    assert torch.all(energy_after <= energy_before + 1e-5)
+    _, energy_after = sheaf(streams)
+    assert torch.all(sheaf.last_energy_after <= sheaf.last_energy_before + 1e-5)
+    assert torch.isfinite(energy_after).all()
 
 
 def test_model_alu_executes_and_persists_register_state():
