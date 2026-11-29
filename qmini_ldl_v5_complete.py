@@ -317,67 +317,64 @@ class ZAME6Memory(nn.Module):
         route_logits = self.router(x).float()
         route_idx = route_logits.topk(self.top_banks, dim=-1).indices
         route_w = torch.softmax(route_logits.gather(-1, route_idx), dim=-1)
+        route_full = torch.zeros_like(route_logits).scatter_(-1, route_idx, route_w)
+
+        # Compute every bank with the cumulative-phase chunk solver. Inactive
+        # banks receive identity decay and zero beta/phase, so they are frozen.
+        bank_output = torch.zeros_like(v)
+        bank_states = []
+        for bank_id in range(self.n_banks):
+            rm = route_full[:, :, bank_id]
+            active = rm > 0.0
+            alpha_m = torch.where(active.unsqueeze(-1), dec, torch.ones_like(dec))
+            theta_m = torch.where(active.unsqueeze(-1), theta, torch.zeros_like(theta))
+            beta_m = rm * beta
+            bank_out, bank_state = chunkwise_symplectic_zame(
+                q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1),
+                alpha_m.unsqueeze(1), beta_m.unsqueeze(1), theta_m.unsqueeze(1),
+                eos_mask=eos_mask, state=st["banks"][bank_id].unsqueeze(1),
+                chunk_size=self.chunk_size,
+            )
+            bank_output = bank_output + rm.unsqueeze(-1) * bank_out[:, 0]
+            bank_states.append(bank_state[:, 0])
+        st["banks"] = torch.stack(bank_states, dim=0)
+
+        # Episodic cache remains token-serial: read-before-write is causal and
+        # every token (including tokens inside the same chunk) has its own update.
         out_all = []
-        bank_states = list(st["banks"].unbind(0))
         for start in range(0, steps, self.chunk_size):
             for t in range(start, min(start + self.chunk_size, steps)):
                 if eos_mask is not None:
                     reset = eos_mask[:, t].bool()
-                    bank_states = [torch.where(reset.view(bsz, 1, 1), 0.0, bank)
-                                   for bank in bank_states]
                     st["epi_k"] = torch.where(reset[:, None, None], 0.0, st["epi_k"])
                     st["epi_v"] = torch.where(reset[:, None, None], 0.0, st["epi_v"])
                     st["epi_usage"] = torch.where(reset[:, None], 0.0, st["epi_usage"])
                     st["epi_valid"] = st["epi_valid"] & (~reset[:, None])
 
                 qt, kt, vt = q[:, t].float(), k[:, t].float(), v[:, t].float()
-                a = dec[:, t].repeat_interleave(2, dim=-1)
-                th = theta[:, t]
-                b = beta[:, t]
-                bank_out = torch.zeros_like(vt)
-                # Inactive banks get identity decay, zero phase and zero write.
-                for m in range(self.n_banks):
-                    match = route_idx[:, t].eq(m)
-                    slot_pos = match.float().argmax(dim=-1)
-                    active = match.any(dim=-1)
-                    rm = torch.where(active, route_w[:, t].gather(1, slot_pos[:, None]).squeeze(1), 0.0)
-                    am = torch.where(active[:, None], a, torch.ones_like(a))
-                    tm = torch.where(active[:, None], th, torch.zeros_like(th))
-                    bm = rm * b
-                    sm = apply_rot2d(bank_states[m] * am[:, None, :], -tm[:, None, :])
-                    old = torch.einsum("bvk,bk->bv", sm, kt)
-                    delta = bm[:, None] * (vt - old)
-                    sm = sm + delta[:, :, None] * kt[:, None, :]
-                    bank_states[m] = sm
-                    bank_out = bank_out + rm[:, None] * torch.einsum("bvk,bk->bv", sm, qt)
-
-                # Read only the cache as it existed BEFORE this token.
                 scores = torch.einsum("bsd,bd->bs", st["epi_k"], qt) * math.sqrt(self.d)
                 valid = st["epi_valid"]
                 scores = scores.masked_fill(~valid, -1e9)
                 probs = torch.softmax(scores, dim=-1) * valid.float()
                 probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
                 epi_out = torch.einsum("bs,bsd->bd", probs, st["epi_v"])
-                total = bank_out + epi_out
-                out_all.append(total)
+                out_all.append(bank_output[:, t] + epi_out)
 
-                # Write current token AFTER read. No future token in this chunk
-                # can influence this token's output or its preceding prefix.
+                # Update cache only AFTER this token has read it.
                 with torch.no_grad():
                     surprise = (vt.detach() - epi_out.detach()).square().sum(dim=-1)
-                    replacement_score = torch.where(valid, st["epi_usage"], -torch.ones_like(st["epi_usage"]))
+                    replacement_score = torch.where(
+                        valid, st["epi_usage"], -torch.ones_like(st["epi_usage"])
+                    )
                     slot = replacement_score.argmin(dim=-1)
                     one = F.one_hot(slot, self.n_slots).to(st["epi_k"].dtype)
                     one3 = one.unsqueeze(-1)
                     st["epi_k"] = st["epi_k"] * (1.0 - one3) + kt.detach().unsqueeze(1) * one3
                     st["epi_v"] = st["epi_v"] * (1.0 - one3) + vt.detach().unsqueeze(1) * one3
-                    st["epi_usage"] = 0.95 * st["epi_usage"] + one * (1.0 + surprise.unsqueeze(-1) * 0.0)
+                    st["epi_usage"] = 0.95 * st["epi_usage"] + one * (1.0 + surprise.unsqueeze(-1))
                     st["epi_valid"] = st["epi_valid"] | one.bool()
-        st["banks"] = torch.stack(bank_states, dim=0)
-        if steps == 0:
-            out = x.new_zeros((bsz, 0, self.d))
-        else:
-            out = torch.stack(out_all, dim=1).to(x.dtype)
+
+        out = torch.stack(out_all, dim=1).to(x.dtype) if steps else x.new_zeros((bsz, 0, self.d))
         return out, st
 
 
