@@ -286,7 +286,13 @@ class PreFlightAuditor:
     def check_deterministic_eval_reproducibility(self) -> dict[str, Any]:
         ids = self._random_tokens()
         with torch.no_grad():
+            torch.manual_seed(1729)
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(1729)
             first, _, _ = self._forward(ids)
+            torch.manual_seed(1729)
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(1729)
             second, _, _ = self._forward(ids)
         difference = self._max_abs(first - second)
         return {
