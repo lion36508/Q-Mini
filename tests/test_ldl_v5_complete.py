@@ -799,3 +799,59 @@ def test_checkpoint_loader_rejects_wrong_format(tmp_path):
         assert "format" in str(exc)
     else:
         raise AssertionError("Wrong checkpoint format was accepted")
+
+
+
+def test_train_stream_consumes_all_batches_without_hidden_step_cap(tmp_path):
+    from qmini_ldl_v5_complete import QMiniLDLv5, load_ldl_checkpoint, train_stream
+
+    torch.manual_seed(109)
+    model = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=2, gamma=0.5)
+    batches = []
+    for _ in range(3):
+        ids = torch.randint(0, 24, (1, 4))
+        labels = torch.randint(0, 24, (1, 4))
+        batches.append({"input_ids": ids, "targets": labels})
+    checkpoint = tmp_path / "stream" / "latest.pt"
+    result = train_stream(
+        model, optimizer, batches, start_step=6, max_steps=None,
+        scheduler=scheduler, checkpoint_path=checkpoint, checkpoint_every=2,
+        checkpoint_metadata={"job": "no-hidden-limit"},
+    )
+    assert result["step"] == 9
+    assert result["processed_batches"] == 3
+    assert result["successful_updates"] == 3
+    assert result["last_metrics"]["updated"] is True
+
+    clone = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    clone_optimizer = torch.optim.AdamW(clone.parameters(), lr=0.1)
+    restored = load_ldl_checkpoint(checkpoint, clone, clone_optimizer)
+    assert restored["step"] == 9
+    assert restored["metadata"]["job"] == "no-hidden-limit"
+
+
+def test_train_stream_honors_only_caller_selected_step_limit():
+    from qmini_ldl_v5_complete import QMiniLDLv5, train_stream
+
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    batches = [
+        (torch.randint(0, 20, (1, 3)), torch.randint(0, 20, (1, 3)))
+        for _ in range(5)
+    ]
+    result = train_stream(
+        model, optimizer, batches, start_step=40, max_steps=2
+    )
+    assert result["step"] == 42
+    assert result["processed_batches"] == 2
