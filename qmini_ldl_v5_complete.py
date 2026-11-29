@@ -910,13 +910,32 @@ class TrainableScratchpadALU(nn.Module):
         return F.log_softmax(logits.float(), dim=-1).gather(-1, action.unsqueeze(-1)).squeeze(-1)
 
     def step(self, hidden, registers, valid, sample=False, forced_cmd=None):
+        if hidden.ndim != 2:
+            raise ValueError("ALU hidden state must have shape [batch, d_model].")
+        if registers.ndim != 2 or valid.shape != registers.shape:
+            raise ValueError("ALU registers and validity mask must both have shape [batch, slots].")
+        if registers.shape[0] != hidden.shape[0] or registers.shape[1] != self.n_slots:
+            raise ValueError("ALU register batch/slot dimensions do not match the policy.")
+        if valid.dtype != torch.bool:
+            valid = valid.bool()
+        if not bool(torch.isfinite(registers[valid]).all()):
+            raise ValueError("Valid ALU registers must contain finite values.")
         lo, ls1, ls2, ld = self.policy_logits(hidden, valid)
         if forced_cmd is None:
             chooser = (lambda z: torch.distributions.Categorical(logits=z).sample()) if sample else (lambda z: z.argmax(dim=-1))
             op, s1, s2, dst = chooser(lo), chooser(ls1), chooser(ls2), chooser(ld)
         else:
-            op = torch.full((hidden.shape[0],), int(forced_cmd[0]), device=hidden.device, dtype=torch.long)
-            s1 = torch.full_like(op, int(forced_cmd[1])); s2 = torch.full_like(op, int(forced_cmd[2])); dst = torch.full_like(op, int(forced_cmd[3]))
+            if len(forced_cmd) != 4:
+                raise ValueError("forced_cmd must be (op, src1, src2, dst).")
+            op_id, src1_id, src2_id, dst_id = (int(value) for value in forced_cmd)
+            if not 0 <= op_id < len(self.OPS):
+                raise ValueError("Forced ALU operation id is out of range.")
+            if any(not 0 <= value < self.n_slots for value in (src1_id, src2_id, dst_id)):
+                raise ValueError("Forced ALU register index is out of range.")
+            op = torch.full((hidden.shape[0],), op_id, device=hidden.device, dtype=torch.long)
+            s1 = torch.full_like(op, src1_id)
+            s2 = torch.full_like(op, src2_id)
+            dst = torch.full_like(op, dst_id)
         logp = self._log_prob(lo, op) + self._log_prob(ls1, s1) + self._log_prob(ls2, s2) + self._log_prob(ld, dst)
         new_reg, new_valid = registers.clone(), valid.clone()
         exact = torch.zeros(hidden.shape[0], device=hidden.device, dtype=torch.float64)
@@ -943,9 +962,15 @@ class TrainableScratchpadALU(nn.Module):
 
     @staticmethod
     def grpo_loss(log_prob, old_log_prob, rewards, clip=0.2):
-        r = rewards.float()
+        if clip <= 0:
+            raise ValueError("GRPO clip must be positive.")
+        current = log_prob.float().reshape(-1)
+        old = old_log_prob.detach().float().reshape(-1)
+        r = rewards.float().reshape(-1)
+        if current.shape != old.shape or current.shape != r.shape:
+            raise ValueError("Current log-probs, old log-probs and rewards must have equal shapes.")
         adv = (r - r.mean()) / (r.std(unbiased=False) + 1e-6)
-        ratio = torch.exp((log_prob.float() - old_log_prob.detach().float()).clamp(-10, 10))
+        ratio = torch.exp((current - old).clamp(-10, 10))
         clipped = ratio.clamp(1.0 - clip, 1.0 + clip)
         return -torch.minimum(ratio * adv, clipped * adv).mean()
 
@@ -1247,6 +1272,17 @@ class QMiniLDLv5(nn.Module):
         if register_valid is None:
             register_valid = torch.zeros((input_ids.shape[0], self.alu.n_slots),
                                           device=input_ids.device, dtype=torch.bool)
+        registers = torch.as_tensor(
+            registers, device=input_ids.device, dtype=torch.float64
+        )
+        register_valid = torch.as_tensor(
+            register_valid, device=input_ids.device, dtype=torch.bool
+        )
+        expected_register_shape = (input_ids.shape[0], self.alu.n_slots)
+        if tuple(registers.shape) != expected_register_shape or tuple(register_valid.shape) != expected_register_shape:
+            raise ValueError(
+                f"ALU registers and valid mask must have shape {expected_register_shape}."
+            )
         alu_hidden = final[:, -1, :]
         out["sheaf_energy"] = sheaf_energy
         out["sheaf_loss"] = sheaf_energy.mean()
