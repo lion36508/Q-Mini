@@ -1156,3 +1156,48 @@ def test_causal_sinkhorn_router_resets_row_history_at_eos():
     _, _, untouched_state = router(x, initial_load=skewed_state, return_state=True)
     assert torch.allclose(mixed_state[0], untouched_state[0], atol=1e-7)
     assert torch.allclose(mixed_state[2], untouched_state[2], atol=1e-7)
+
+
+
+def test_pondernet_early_exit_reduces_eval_loops_but_not_training_unroll():
+    torch.manual_seed(157)
+    model = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=4, chunk_size=2,
+    ).eval()
+    with torch.no_grad():
+        model.halt.weight.zero_()
+        model.halt.bias.fill_(20.0)
+    ids = torch.randint(0, 24, (2, 5))
+    with torch.no_grad():
+        early = model(ids, early_exit=True, halt_threshold=0.99)
+        full = model(ids, early_exit=False, n_loops=4)
+    assert early["ponder_steps"] == 1
+    assert len(early["states"]["router_loads"]) == 1
+    assert early["ponder_probs"].shape[0] == 2
+    assert torch.allclose(
+        early["ponder_probs"].sum(dim=0),
+        torch.ones_like(early["ponder_probs"][0]),
+        atol=1e-6,
+    )
+    assert full["ponder_steps"] == 4
+
+    model.train()
+    training = model(ids, targets=torch.randint(0, 24, ids.shape), early_exit=True)
+    assert training["ponder_steps"] == 2
+    assert len(training["states"]["router_loads"]) == 2
+
+
+def test_pondernet_rejects_invalid_halt_threshold():
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=2, chunk_size=2,
+    )
+    ids = torch.randint(0, 16, (1, 3))
+    for threshold in (0.0, -0.1, 1.1, float("nan"), float("inf")):
+        try:
+            model(ids, early_exit=True, halt_threshold=threshold)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid PonderNet halt threshold was accepted")
