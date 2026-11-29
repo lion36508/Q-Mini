@@ -1026,6 +1026,8 @@ class TrainableScratchpadALU(nn.Module):
     def rule_trace_loss(self, hidden, valid, targets):
         if not isinstance(targets, (tuple, list)) or len(targets) != 4:
             raise ValueError("ALU rule trace requires four targets: op, src1, src2 and dst.")
+        if not bool(valid.bool().any()):
+            raise ValueError("ALU rule-trace supervision requires initialized registers.")
         logits = self.policy_logits(hidden, valid)
         losses = []
         expected_shape = logits[0].shape[:-1]
