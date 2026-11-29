@@ -639,3 +639,81 @@ def test_train_one_batch_rejects_reserved_forward_kwargs():
         assert "cannot override core arguments" in str(exc)
     else:
         raise AssertionError("reserved forward argument was accepted")
+
+
+
+def test_archive_packers_reject_overflow_and_malformed_lengths():
+    import numpy as np
+    from qmini_ldl_v5_complete import (
+        pack_6bit_scales,
+        pack_base5,
+        unpack_6bit_scales,
+        unpack_base5_nodiv,
+    )
+
+    for values, packer in (
+        (np.array([256], dtype=np.int64), pack_base5),
+        (np.array([-1], dtype=np.int64), pack_base5),
+        (np.array([5], dtype=np.int64), pack_base5),
+        (np.array([256], dtype=np.int64), pack_6bit_scales),
+        (np.array([-1], dtype=np.int64), pack_6bit_scales),
+        (np.array([64], dtype=np.int64), pack_6bit_scales),
+    ):
+        try:
+            packer(values)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid integer code was accepted")
+    try:
+        unpack_base5_nodiv(bytes([0, 0]), 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Trailing Base-5 byte was accepted")
+    try:
+        unpack_6bit_scales(bytes([0, 0, 0, 0, 0, 0]), 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Trailing 6-bit scale bytes were accepted")
+
+
+def test_alu_rejects_invalid_forced_commands_and_grpo_shapes():
+    from qmini_ldl_v5_complete import TrainableScratchpadALU
+
+    alu = TrainableScratchpadALU(16, n_slots=4)
+    hidden = torch.randn(2, 16)
+    registers = torch.zeros(2, 4, dtype=torch.float64)
+    valid = torch.ones(2, 4, dtype=torch.bool)
+    for command in ((99, 0, 1, 2), (0, 0, 9, 2), (0, 0, 1)):
+        try:
+            alu.step(hidden, registers, valid, forced_cmd=command)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid forced ALU action was accepted")
+    try:
+        alu.grpo_loss(torch.zeros(2), torch.zeros(3), torch.ones(2))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Mismatched GRPO vectors were accepted")
+
+
+def test_model_normalizes_external_alu_registers_to_model_device():
+    model = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    ids = torch.randint(0, 24, (1, 3))
+    registers = torch.zeros(1, 32, dtype=torch.float64)
+    valid = torch.zeros(1, 32, dtype=torch.bool)
+    registers[0, 0], registers[0, 1] = 2.0, 7.0
+    valid[0, 0] = valid[0, 1] = True
+    result = model(
+        ids, run_alu=True, alu_registers=registers, alu_valid=valid,
+        alu_command=(0, 0, 1, 3),
+    )
+    assert result["states"]["alu_registers"].device == ids.device
+    assert float(result["states"]["alu_registers"][0, 3]) == 9.0
