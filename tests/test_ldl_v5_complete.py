@@ -1603,3 +1603,37 @@ def test_qma6_export_requires_bytes_like_tokenizer_and_json_config_type(tmp_path
             pass
         else:
             raise AssertionError("Invalid QMA6 metadata type was accepted")
+
+
+
+def test_healer_rollback_snapshot_tracks_scheduler_updated_learning_rate():
+    from qmini_ldl_v5_complete import AutoHealCircuitBreaker, QMiniLDLv5, train_stream
+
+    torch.manual_seed(173)
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+    healer = AutoHealCircuitBreaker(
+        model, optimizer, z_thresh=1e9, warmup=0, max_skips=1
+    )
+    ids = torch.randint(0, 20, (1, 4))
+    labels = torch.randint(0, 20, (1, 4))
+    accepted = train_stream(
+        model, optimizer, [(ids, labels)],
+        scheduler=scheduler, healer=healer,
+    )
+    assert accepted["successful_updates"] == 1
+    assert optimizer.param_groups[0]["lr"] == 0.005
+    assert healer.snapshot_optimizer["param_groups"][0]["lr"] == 0.005
+
+    healer.z_thresh = -1e9
+    rejected = train_stream(
+        model, optimizer, [(ids, labels)],
+        scheduler=scheduler, healer=healer,
+    )
+    assert rejected["successful_updates"] == 0
+    assert rejected["step"] == 1
+    assert optimizer.param_groups[0]["lr"] == 0.0025
