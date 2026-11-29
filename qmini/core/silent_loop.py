@@ -279,6 +279,9 @@ class SilentThinkingEngine(nn.Module):
         loop_states: list[torch.Tensor] = []
         exit_probabilities: list[torch.Tensor] = []
         survival = torch.ones((*anchor.shape[:2], 1), device=anchor.device, dtype=torch.float32)
+        # Halting is token-local. A batch-wide .all() decision lets a future
+        # token keep earlier positions thinking for extra iterations.
+        active_mask = torch.ones_like(survival, dtype=torch.bool)
         previous_stable: torch.Tensor | None = None
         last_workspace = anchor.new_zeros((*anchor.shape[:2], self.workspace.max_modules), dtype=torch.float32)
         last_controller = anchor.new_zeros((*anchor.shape[:2], 3), dtype=torch.float32)
@@ -289,9 +292,10 @@ class SilentThinkingEngine(nn.Module):
 
         for loop_index in range(1, steps + 1):
             hop = self._memory_read(memory, memory_states, state, alpha)
-            state, last_workspace = self._one_step(
+            candidate_state, last_workspace = self._one_step(
                 state, anchor, hop, alu_feedback, loop_index, alpha
             )
+            state = torch.where(active_mask, candidate_state, state)
             if perturbed_state is not None:
                 # The perturbed and reference trajectories use one batched field
                 # evaluation. The same frozen retrieval is supplied to both.
@@ -306,7 +310,10 @@ class SilentThinkingEngine(nn.Module):
                     paired_state, paired_anchor, paired_hop, paired_alu,
                     loop_index, alpha
                 )
-                perturbed_state = paired_next[anchor.shape[0]:]
+                candidate_perturbed = paired_next[anchor.shape[0]:]
+                perturbed_state = torch.where(
+                    active_mask, candidate_perturbed, perturbed_state
+                )
                 last_ftle, last_confidence = compute_lyapunov_ftle(
                     state, perturbed_state, eta0=self.chaos_eta, steps=loop_index
                 )
@@ -335,19 +342,29 @@ class SilentThinkingEngine(nn.Module):
                 apply_linear(self.halt_projection, normalized, alpha).float()
             ).clamp(1e-6, 1.0 - 1e-6)
             proposed_exit = survival * halt_lambda
-            should_stop = (
-                not self.training
-                and loop_index >= 2
-                and bool(two_step_stable.all())
+            halt_now = (
+                active_mask.squeeze(-1)
+                & (loop_index >= 2)
+                & two_step_stable
+                & (not self.training)
             )
-            final_step = loop_index == steps or should_stop
+            final_step = loop_index == steps
             if final_step:
+                # Any probability mass not emitted by prior steps exits now.
                 exit_probability = survival
             else:
-                exit_probability = proposed_exit
+                # Stable tokens consume their remaining mass and freeze;
+                # other tokens continue with the usual PonderNet survival.
+                exit_probability = torch.where(
+                    halt_now.unsqueeze(-1), survival, proposed_exit
+                )
+                survival = torch.where(
+                    halt_now.unsqueeze(-1),
+                    torch.zeros_like(survival),
+                    survival * (1.0 - halt_lambda),
+                )
+            active_mask = active_mask & ~halt_now.unsqueeze(-1)
             exit_probabilities.append(exit_probability.squeeze(-1))
-            if not final_step:
-                survival = survival * (1.0 - halt_lambda)
 
             if self.alu_callback is not None:
                 request_alu = last_controller.argmax(dim=-1).eq(1)
@@ -372,7 +389,7 @@ class SilentThinkingEngine(nn.Module):
                 # Keep anchor attached so the prelude receives gradients.
                 state = state.detach()
 
-            if final_step:
+            if final_step or not bool(active_mask.any()):
                 break
 
         p_exit = torch.stack(exit_probabilities, dim=-1)
