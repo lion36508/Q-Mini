@@ -294,6 +294,7 @@ def test_training_cli_exposes_explicit_numerical_policy_migration(
         "--config", "configs/qmini_smoke.json",
         "--train-bin", "train.bin",
         "--valid-bin", "valid.bin",
+        "--tokenizer", "tokenizer.json",
         "--output-dir", "run",
         "--steps", "1",
     ]
