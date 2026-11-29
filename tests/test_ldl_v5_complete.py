@@ -1970,3 +1970,47 @@ def test_qma6_crc_protects_header_metadata_not_only_tensor_body(tmp_path):
         assert "CRC32 checksum mismatch" in str(exc)
     else:
         raise AssertionError("QMA6 loader accepted tampered tensor configuration metadata.")
+
+
+
+def test_all_padding_train_batch_skips_adamw_decay_momentum_and_router_updates():
+    from qmini_ldl_v5_complete import QMiniLDLv5, train_one_batch
+
+    torch.manual_seed(191)
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=0.02, weight_decay=0.5
+    )
+    ids = torch.randint(0, 20, (1, 4))
+    labels = torch.randint(0, 20, (1, 4))
+    first = train_one_batch(model, optimizer, ids, labels)
+    assert first["updated"] is True
+    before_model = {
+        name: value.detach().clone() for name, value in model.state_dict().items()
+    }
+    before_optimizer = optimizer.state_dict()
+    padded = torch.full_like(labels, -100)
+    skipped = train_one_batch(model, optimizer, ids, padded)
+    assert skipped["updated"] is False
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before_model[name])
+    assert optimizer.state_dict()["param_groups"] == before_optimizer["param_groups"]
+
+
+def test_train_batch_respects_custom_ignore_index_for_supervision_detection():
+    from qmini_ldl_v5_complete import QMiniLDLv5, train_one_batch
+
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ids = torch.randint(0, 20, (1, 4))
+    labels = torch.full_like(ids, -1)
+    skipped = train_one_batch(
+        model, optimizer, ids, labels, ignore_index=-1
+    )
+    assert skipped["updated"] is False
