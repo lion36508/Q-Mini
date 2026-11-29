@@ -1847,7 +1847,12 @@ class FisherSleepConsolidator:
                 self.residual[key] = torch.zeros_like(parameter, dtype=torch.float32)
 
     def state_dict(self, model):
-        named = dict(model.named_parameters())
+        current_names = {
+            id(parameter): name for name, parameter in model.named_parameters()
+            if parameter.requires_grad
+        }
+        if current_names != self._name_by_id:
+            raise ValueError("Fisher consolidator is attached to a different model parameter set.")
         return {
             "fisher": {
                 self._name_by_id[key]: value.detach().cpu().clone()
@@ -1865,7 +1870,7 @@ class FisherSleepConsolidator:
         residual = state.get("residual", {})
         expected = {name for name, parameter in named.items() if parameter.requires_grad}
         received = set(fisher)
-        if strict and received != expected:
+        if strict and (received != expected or set(residual) != expected):
             raise ValueError(
                 f"Fisher parameter names differ; missing={sorted(expected-received)}, "
                 f"extra={sorted(received-expected)}."
@@ -1884,6 +1889,12 @@ class FisherSleepConsolidator:
             r_value = residual[name].to(device=parameter.device, dtype=torch.float32)
             if f_value.shape != parameter.shape or r_value.shape != parameter.shape:
                 raise ValueError(f"Fisher/residual shape mismatch for {name}.")
+            if (
+                not torch.isfinite(f_value).all()
+                or not torch.isfinite(r_value).all()
+                or torch.any(f_value < 0)
+            ):
+                raise ValueError(f"Invalid Fisher/residual values for {name}.")
             key = id(parameter)
             self._name_by_id[key] = name
             self.fisher[key] = f_value.clone()
@@ -1905,8 +1916,11 @@ class FisherSleepConsolidator:
         key = id(parameter)
         if key not in self.fisher:
             raise ValueError("Parameter was not registered with this consolidator.")
-        if lr_sleep < 0 or lambda_f <= 0:
-            raise ValueError("lr_sleep must be non-negative and lambda_f positive.")
+        if (
+            not math.isfinite(float(lr_sleep)) or lr_sleep < 0
+            or not math.isfinite(float(lambda_f)) or lambda_f <= 0
+        ):
+            raise ValueError("lr_sleep must be finite/non-negative and lambda_f finite/positive.")
         scale = torch.as_tensor(
             scale_per_elem, device=parameter.device, dtype=torch.float32
         ).clamp_min(1e-8)
@@ -1915,6 +1929,8 @@ class FisherSleepConsolidator:
         )
         if scale.shape != parameter.shape or gradient.shape != parameter.shape:
             raise ValueError("Fisher sleep gradient and scale must match parameter shape.")
+        if not torch.isfinite(scale).all() or not torch.isfinite(gradient).all():
+            raise ValueError("Fisher sleep gradient and scale must be finite.")
         residual = self.residual[key]
         residual.add_(-lr_sleep * gradient / (self.fisher[key] + lambda_f))
         commit = residual.abs() >= (0.25 * scale)
