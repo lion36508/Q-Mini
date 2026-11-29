@@ -544,6 +544,7 @@ class ZAME6Memory(nn.Module):
         self.n_banks = n_banks
         self.top_banks = top_banks
         self.n_slots = n_slots
+        self.n_epi_slots = n_slots  # Compatibility alias for the episodic-bank terminology.
         self.chunk_size = chunk_size
         self.qkv = GroupLiquidLinear(d_model, 3 * d_model)
         self.decay = nn.Linear(d_model, d_model // 2)
