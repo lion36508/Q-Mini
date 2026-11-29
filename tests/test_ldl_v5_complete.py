@@ -414,3 +414,51 @@ def test_full_model_streaming_prefix_matches_batched_execution():
     assert torch.allclose(whole["logits"][:, 4:], second["logits"], atol=2e-5)
     assert torch.equal(whole["states"]["induction"]["cursor"],
                        second["states"]["induction"]["cursor"])
+
+
+
+def test_causal_sinkhorn_router_prefix_independence_and_load_balance():
+    from qmini_ldl_v5_complete import CausalSinkhornRouter
+
+    torch.manual_seed(61)
+    router = CausalSinkhornRouter(
+        d_model=24, n_experts=4, top_k=2, tau=0.35,
+        rho=0.9, sinkhorn_iters=5,
+    ).eval()
+    x = torch.randn(8, 9, 24)
+    altered = x.clone()
+    altered[:, 5:] = torch.randn_like(altered[:, 5:]) * 4.0
+    load_before = router.ema_load.clone()
+    idx_a, weight_a = router(x)
+    idx_b, weight_b = router(altered)
+    assert torch.equal(idx_a[:, :5], idx_b[:, :5])
+    assert torch.allclose(weight_a[:, :5], weight_b[:, :5], atol=1e-7)
+    assert torch.all(weight_a >= 0)
+    assert torch.allclose(weight_a.sum(dim=-1), torch.ones(8, 9), atol=1e-6)
+    # Evaluation is side-effect free.
+    assert torch.equal(router.ema_load, load_before)
+
+    router.train()
+    idx, weights = router(x)
+    assert torch.isfinite(weights).all()
+    assert torch.allclose(router.ema_load.sum(), torch.tensor(1.0), atol=1e-5)
+    assert torch.all(router.ema_load >= 0)
+    old_bias = router.expert_bias.clone()
+    router.update_sequence_load(idx)
+    assert torch.isfinite(router.expert_bias).all()
+    assert torch.all(router.expert_bias.abs() <= 2.0)
+    assert not torch.isnan(old_bias).any()
+
+
+def test_causal_sinkhorn_router_stream_suffix_does_not_change_prefix():
+    from qmini_ldl_v5_complete import CausalSinkhornRouter
+
+    torch.manual_seed(67)
+    router = CausalSinkhornRouter(16, n_experts=5, top_k=2).eval()
+    x = torch.randn(2, 12, 16)
+    y = x.clone()
+    y[:, 7:] = y[:, 7:] * -9.0
+    i1, w1 = router(x)
+    i2, w2 = router(y)
+    assert torch.equal(i1[:, :7], i2[:, :7])
+    assert torch.allclose(w1[:, :7], w2[:, :7], atol=1e-7)
