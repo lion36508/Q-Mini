@@ -965,11 +965,15 @@ def test_legacy_resume_requires_separate_numerical_policy_migration_opt_in(
     with pytest.raises(ValueError, match="Legacy checkpoint has no saved numerical policy"):
         train_model(tiny_config, train_bin, valid_bin, run, **common)
 
-    train_model(
-        tiny_config, train_bin, valid_bin, run,
-        **common,
-        allow_numerical_policy_migration=True,
-    )
+    with pytest.warns(
+        RuntimeWarning,
+        match="Legacy checkpoint accepted without dataset and optimizer-contract verification",
+    ):
+        train_model(
+            tiny_config, train_bin, valid_bin, run,
+            **common,
+            allow_numerical_policy_migration=True,
+        )
     migrated = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     history = migrated["resume_contract"]["numerical_policy_migrations"]
     assert len(history) == 1
