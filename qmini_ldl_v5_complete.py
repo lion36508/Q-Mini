@@ -426,15 +426,43 @@ class GroupLiquidLinear(nn.Linear):
         return F.linear(x, w_eff, self.bias)
 
 
+
+def _validate_zame_inputs(q, k, v, alpha_pair, beta, theta, eos_mask=None, state=None):
+    if q.ndim != 4 or k.shape != q.shape:
+        raise ValueError("q and k must have the same [batch, heads, time, key_dim] shape.")
+    batch, heads, steps, key_dim = q.shape
+    if key_dim % 2:
+        raise ValueError("ZAME key_dim must be even for pairwise rotations.")
+    if v.ndim != 4 or v.shape[:3] != (batch, heads, steps):
+        raise ValueError("v must have shape [batch, heads, time, value_dim].")
+    expected_pair = (batch, heads, steps, key_dim // 2)
+    if alpha_pair.shape != expected_pair or theta.shape != expected_pair:
+        raise ValueError("alpha_pair and theta must have shape [batch, heads, time, key_dim/2].")
+    if beta.shape != (batch, heads, steps):
+        raise ValueError("beta must have shape [batch, heads, time].")
+    if eos_mask is not None and eos_mask.shape != (batch, steps):
+        raise ValueError("eos_mask must have shape [batch, time].")
+    expected_state = (batch, heads, v.shape[-1], key_dim)
+    if state is not None and tuple(state.shape) != expected_state:
+        raise ValueError(f"Initial ZAME state must have shape {expected_state}.")
+    tensors = [q, k, v, alpha_pair, beta, theta]
+    if eos_mask is not None:
+        tensors.append(eos_mask)
+    if state is not None:
+        tensors.append(state)
+    if any(tensor.device != q.device for tensor in tensors):
+        raise ValueError("All ZAME inputs and state must be on the same device.")
+    return batch, heads, steps, key_dim, v.shape[-1]
+
+
 def sequential_symplectic_zame(
     q, k, v, alpha_pair, beta, theta, eos_mask=None, state=None,
     max_state_norm: Optional[float] = None,
 ):
     """Exact causal recurrence; accepts/returns physical state for stream continuation."""
-    bsz, heads, steps, dk = q.shape
-    dv = v.shape[-1]
-    if dk % 2 or alpha_pair.shape[-1] * 2 != dk or theta.shape[-1] * 2 != dk:
-        raise ValueError("ZAME key dimension and pair parameters are incompatible.")
+    bsz, heads, steps, dk, dv = _validate_zame_inputs(
+        q, k, v, alpha_pair, beta, theta, eos_mask, state
+    )
     s = (torch.zeros((bsz, heads, dv, dk), device=q.device, dtype=torch.float32)
          if state is None else state.float().clone())
     alpha = alpha_pair.repeat_interleave(2, dim=-1).float()
@@ -471,10 +499,10 @@ def chunkwise_symplectic_zame(
     a nonlinear clamp inside an exact linear scan would make results depend on
     chunk_size.
     """
-    if chunk_size < 1:
-        raise ValueError("chunk_size must be positive.")
-    bsz, heads, steps, dk = q.shape
-    dv = v.shape[-1]
+    chunk_size = _positive_int(chunk_size, "chunk_size")
+    bsz, heads, steps, dk, dv = _validate_zame_inputs(
+        q, k, v, alpha_pair, beta, theta, eos_mask, state
+    )
     s = (torch.zeros((bsz, heads, dv, dk), device=q.device, dtype=torch.float32)
          if state is None else state.float().clone())
     alpha = alpha_pair.repeat_interleave(2, dim=-1).float()
