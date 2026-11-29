@@ -1430,16 +1430,26 @@ def train_one_batch(
     shield: Optional[FastTwoPassPCGradShield] = None,
     healer: Optional["AutoHealCircuitBreaker"] = None,
     max_grad_norm: float = 1.0,
+    forward_kwargs: Optional[dict[str, Any]] = None,
 ):
     """One explicit train step with CE-first PCGrad and optional auto-heal.
 
-    The circuit breaker must be constructed with the same model and optimizer.
-    It evaluates gradients before optimizer.step(), so its saved model/optimizer
-    snapshots remain a matched pair.
+    forward_kwargs passes optional objectives such as ALU rule-trace labels,
+    sampled ALU actions and GRPO rewards into the same optimization step.
+    Reserved core arguments cannot be overridden.
+    The circuit breaker must be constructed with the same model and optimizer;
+    it checks gradients before optimizer.step() so its snapshots stay matched.
     """
+    extra = dict(forward_kwargs or {})
+    reserved = {"input_ids", "targets", "eos_mask", "n_loops"}
+    conflict = reserved.intersection(extra)
+    if conflict:
+        raise ValueError(f"forward_kwargs cannot override core arguments: {sorted(conflict)}")
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    output = model(input_ids, targets=targets, eos_mask=eos_mask, n_loops=n_loops)
+    output = model(
+        input_ids, targets=targets, eos_mask=eos_mask, n_loops=n_loops, **extra
+    )
     auxiliary = output["loss"] - output["ce_loss"]
     if shield is None:
         output["loss"].backward()
