@@ -99,7 +99,7 @@ def smooth_state_ceiling(
     scale = float(max_norm) / denominator
     # Avoid an exactly-M result after finite-precision multiplication/casting.
     margin = 1e-3 if state.dtype in (torch.float16, torch.bfloat16) else 1e-6
-    scale = scale.clamp(max=1.0 - margin)
+    scale = scale * (1.0 - margin)
     return (sf * scale).to(dtype=state.dtype)
 
 
