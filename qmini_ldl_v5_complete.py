@@ -1915,18 +1915,23 @@ def train_one_batch(
     else:
         shield.backward(list(model.parameters()), output["ce_loss"], auxiliary)
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-    finite = bool(torch.isfinite(grad_norm))
+    loss_is_finite = bool(torch.isfinite(output["loss"].detach()))
+    grad_is_finite = bool(torch.isfinite(grad_norm))
+    finite = loss_is_finite and grad_is_finite
+    grad_norm_value = float(grad_norm.detach())
+    has_gradient = grad_is_finite and grad_norm_value > 0.0
     target_tensor = torch.as_tensor(targets)
     has_language_signal = bool(target_tensor.ne(ignore_index).any())
     has_alu_signal = (
         extra.get("alu_targets") is not None or extra.get("alu_rewards") is not None
     )
     has_supervision = has_language_signal or has_alu_signal
-    should_step = finite and has_supervision
-    if healer is not None and has_supervision:
-        should_step = healer.check_and_heal(
-            model, optimizer, float(output["loss"].detach()), float(grad_norm.detach())
+    should_step = finite and has_supervision and has_gradient
+    if healer is not None and has_supervision and (not finite or has_gradient):
+        healer_ok = healer.check_and_heal(
+            model, optimizer, float(output["loss"].detach()), grad_norm_value
         )
+        should_step = should_step and healer_ok
     post_step_finite = True
     if should_step:
         if consolidator is not None:
