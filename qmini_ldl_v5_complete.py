@@ -2073,6 +2073,7 @@ def load_ldl_checkpoint(
     if consolidator is not None:
         consolidator.load_state_dict(model, payload["fisher_sleep"], strict=strict)
 
+    if restore_rng:
         random.setstate(rng["python"])
         np.random.set_state(rng["numpy"])
         torch.set_rng_state(rng["torch_cpu"].cpu())
