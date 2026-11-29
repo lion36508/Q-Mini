@@ -335,7 +335,6 @@ def test_qma6_archive_roundtrip_bit_budget_and_crc(tmp_path):
         raise AssertionError("QMA6 corruption was not detected")
 
     header_archive = tmp_path / "header-corrupt.qma"
-    valid_bytes = bytearray(save_bytes := (tmp_path / "valid-header.qma").read_bytes()) if (tmp_path / "valid-header.qma").exists() else None
     save_qma_v2(
         header_archive, model, config={"name": "ldl-v5-test"}, tokenizer_bytes=b"tok-bytes"
     )
