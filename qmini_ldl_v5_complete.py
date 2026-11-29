@@ -2030,34 +2030,49 @@ def load_ldl_checkpoint(
         raise ValueError("Unsupported LDL checkpoint format.")
     if int(payload.get("version", -1)) != LDL_CHECKPOINT_VERSION:
         raise ValueError("Unsupported LDL checkpoint version.")
-    if "model" not in payload or "step" not in payload:
-        raise ValueError("LDL checkpoint is missing model or step data.")
+    if "model" not in payload or "step" not in payload or not isinstance(payload["model"], dict):
+        raise ValueError("LDL checkpoint is missing valid model or step data.")
     step = int(payload["step"])
     if step < 0:
         raise ValueError("LDL checkpoint step is invalid.")
 
-    model.load_state_dict(payload["model"], strict=strict)
-    if optimizer is not None:
-        if payload.get("optimizer") is None:
-            raise ValueError("Checkpoint does not contain optimizer state.")
-        optimizer.load_state_dict(payload["optimizer"])
-    if scheduler is not None:
-        if payload.get("scheduler") is None:
-            raise ValueError("Checkpoint does not contain scheduler state.")
-        scheduler.load_state_dict(payload["scheduler"])
-    if healer is not None:
-        if payload.get("healer") is None:
-            raise ValueError("Checkpoint does not contain circuit-breaker state.")
-        healer.load_state_dict(payload["healer"])
-    if consolidator is not None:
-        if payload.get("fisher_sleep") is None:
-            raise ValueError("Checkpoint does not contain Fisher sleep state.")
-        consolidator.load_state_dict(model, payload["fisher_sleep"], strict=strict)
-
+    # Validate requested components and tensor shapes before mutating the caller's
+    # model or optimizer, so a mismatched checkpoint cannot leave a half-loaded run.
+    if optimizer is not None and payload.get("optimizer") is None:
+        raise ValueError("Checkpoint does not contain optimizer state.")
+    if scheduler is not None and payload.get("scheduler") is None:
+        raise ValueError("Checkpoint does not contain scheduler state.")
+    if healer is not None and payload.get("healer") is None:
+        raise ValueError("Checkpoint does not contain circuit-breaker state.")
+    if consolidator is not None and payload.get("fisher_sleep") is None:
+        raise ValueError("Checkpoint does not contain Fisher sleep state.")
     if restore_rng:
         rng = payload.get("rng")
-        if not isinstance(rng, dict):
-            raise ValueError("Checkpoint is missing RNG states.")
+        required_rng = {"python", "numpy", "torch_cpu"}
+        if not isinstance(rng, dict) or not required_rng.issubset(rng):
+            raise ValueError("Checkpoint is missing required RNG states.")
+
+    expected_model = model.state_dict()
+    incoming_model = payload["model"]
+    if strict and set(expected_model) != set(incoming_model):
+        missing = sorted(set(expected_model) - set(incoming_model))
+        extra = sorted(set(incoming_model) - set(expected_model))
+        raise ValueError(f"Checkpoint model keys differ; missing={missing}, extra={extra}.")
+    for name in set(expected_model).intersection(incoming_model):
+        value = incoming_model[name]
+        if not torch.is_tensor(value) or value.shape != expected_model[name].shape:
+            raise ValueError(f"Checkpoint tensor shape/type mismatch for {name}.")
+
+    model.load_state_dict(incoming_model, strict=strict)
+    if optimizer is not None:
+        optimizer.load_state_dict(payload["optimizer"])
+    if scheduler is not None:
+        scheduler.load_state_dict(payload["scheduler"])
+    if healer is not None:
+        healer.load_state_dict(payload["healer"])
+    if consolidator is not None:
+        consolidator.load_state_dict(model, payload["fisher_sleep"], strict=strict)
+
         random.setstate(rng["python"])
         np.random.set_state(rng["numpy"])
         torch.set_rng_state(rng["torch_cpu"].cpu())
