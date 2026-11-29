@@ -4,6 +4,7 @@ These finite-dimensional reference implementations are separate from the
 production model forward path and do not constitute the complete theory.
 """
 
+from .bayesian import BayesianDisintegration, FiniteBayesianLens
 from .causal import FiniteCausalModel
 from .eprop import LIFEligibilityStep, lif_eprop_step
 from .inference import (
@@ -12,10 +13,7 @@ from .inference import (
     categorical_variational_free_energy,
     expected_free_energy_categorical,
 )
-from .jump_diffusion import (
-    CompoundPoissonJumpSample,
-    sample_tilted_compound_poisson,
-)
+from .jump_diffusion import CompoundPoissonJumpSample, sample_tilted_compound_poisson
 from .metriplectic import (
     MetriplecticOperators,
     build_metriplectic_operators,
@@ -32,8 +30,10 @@ from .vsa import bind, bundle, cosine_similarity, permute, random_bipolar_hyperv
 from .wasserstein import SinkhornResult, sinkhorn_divergence, sinkhorn_transport
 
 __all__ = [
+    "BayesianDisintegration",
     "CompoundPoissonJumpSample",
     "ExpectedFreeEnergy",
+    "FiniteBayesianLens",
     "FiniteCausalModel",
     "LIFEligibilityStep",
     "MetriplecticOperators",
