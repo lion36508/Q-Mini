@@ -1919,3 +1919,25 @@ def test_model_persists_explicit_alu_register_initialization_without_execution()
         )
     assert torch.equal(result["states"]["alu_registers"], registers)
     assert torch.equal(result["states"]["alu_valid"], valid)
+
+
+
+def test_model_rejects_malformed_per_loop_router_state():
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=2, chunk_size=2,
+    )
+    ids = torch.randint(0, 16, (2, 3))
+    malformed_states = (
+        {"router_loads": [torch.ones(2, 3)]},
+        {"router_loads": [torch.tensor([[float("nan")] * 4] * 2)]},
+        {"router_loads": [torch.zeros(2, 4)]},
+        {"router_loads": [torch.ones(2, 4), torch.ones(2, 4), torch.ones(2, 4)]},
+    )
+    for state in malformed_states:
+        try:
+            model(ids, states=state, n_loops=1)
+        except ValueError as exc:
+            assert "router_loads" in str(exc)
+        else:
+            raise AssertionError("Malformed per-loop router state was accepted")
