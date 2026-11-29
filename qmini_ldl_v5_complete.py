@@ -1353,11 +1353,11 @@ class QMiniLDLv5(nn.Module):
             if use_early_exit:
                 remaining_mass = remaining_mass * (1.0 - lambda_i).clamp_min(1e-8)
                 if bool(torch.all((1.0 - remaining_mass) >= halt_threshold)):
-                    # Preserve the small residual probability by assigning it to
-                    # the same final state; ponder_exit_distribution treats its
-                    # final step as the unspent mass.
+                    # Preserve the residual probability by assigning it to the
+                    # same final state. This adds one final distribution slot.
                     loop_states.append(s)
                     lams.append(torch.ones_like(lambda_i))
+                    count = len(loop_states)
                     break
         if self.training and route_assignments:
             self.router.update_sequence_load(torch.cat(route_assignments, dim=1))
