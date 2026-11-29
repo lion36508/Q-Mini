@@ -257,3 +257,42 @@ def test_tokenizer_aborts_if_source_changes_while_lazy_iterator_is_consumed(
         )
     assert not output.exists()
     assert not output.with_name(output.name + ".qmini.json").exists()
+
+
+def test_tokenizer_aborts_if_source_changes_during_artifact_serialization(
+    tmp_path, monkeypatch
+):
+    import qmini.tokenizer as tokenizer_module
+
+    corpus = tmp_path / "publish-guard.txt"
+    corpus.write_text(
+        "A first independent training document with enough words for tokenizer fitting."
+        "\n\n"
+        "A second document contains other independent words for tokenizer fitting.",
+        encoding="utf-8",
+    )
+    output = tmp_path / "publish-guard-tokenizer.json"
+    original_save = tokenizer_module.Tokenizer.save
+
+    def mutate_after_save(tokenizer, path):
+        original_save(tokenizer, path)
+        corpus.write_text(
+            "The source changed after BPE fitting but before tokenizer publication."
+            "\n\n"
+            "A second changed source document with a different vocabulary.",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(tokenizer_module.Tokenizer, "save", mutate_after_save)
+    with pytest.raises(RuntimeError, match="changed before tokenizer artifact publication"):
+        train_tokenizer(
+            [corpus],
+            output,
+            vocab_size=300,
+            min_frequency=1,
+            validation_fraction=0.25,
+        )
+    assert not output.exists()
+    assert not output.with_name(output.name + ".qmini.json").exists()
+    assert not output.with_name(output.name + ".tmp").exists()
+    assert not output.with_name(output.name + ".qmini.json.tmp").exists()
