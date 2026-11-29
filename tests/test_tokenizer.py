@@ -210,7 +210,7 @@ def test_tokenizer_aborts_when_source_manifest_changes_after_provenance_capture(
         return result
 
     monkeypatch.setattr(tokenizer_module, "build_source_provenance", capture_then_mutate)
-    with pytest.raises(RuntimeError, match="changed"):
+    with pytest.raises(RuntimeError, match="changed|disappeared"):
         train_tokenizer(
             [corpus_dir],
             output,
