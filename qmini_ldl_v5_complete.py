@@ -1927,7 +1927,7 @@ def train_one_batch(
     )
     has_supervision = has_language_signal or has_alu_signal
     should_step = finite and has_supervision and has_gradient
-    if healer is not None and has_supervision and (not finite or has_gradient):
+    if healer is not None and (not finite or (has_supervision and has_gradient)):
         healer_ok = healer.check_and_heal(
             model, optimizer, float(output["loss"].detach()), grad_norm_value
         )
