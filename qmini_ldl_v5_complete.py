@@ -1725,6 +1725,7 @@ def train_stream(
     healer: Optional[AutoHealCircuitBreaker] = None,
     consolidator: Optional[Any] = None,
     max_grad_norm: float = 1.0,
+    n_loops: Optional[int] = None,
     checkpoint_path: Optional[str | Path] = None,
     checkpoint_every: int = 100,
     checkpoint_metadata: Optional[dict[str, Any]] = None,
@@ -1749,6 +1750,8 @@ def train_stream(
         raise ValueError("checkpoint_every must be a non-negative integer.")
     if not math.isfinite(float(max_grad_norm)) or max_grad_norm <= 0:
         raise ValueError("max_grad_norm must be finite and positive.")
+    if n_loops is not None:
+        n_loops = _positive_int(n_loops, "n_loops")
     step = int(start_step)
     successful_updates = 0
     processed = 0
@@ -1794,6 +1797,7 @@ def train_stream(
 
             metrics = train_one_batch(
                 model, optimizer, input_ids, targets, eos_mask=eos_mask,
+                eos_mask=eos_mask, n_loops=n_loops,
                 shield=shield, healer=healer, consolidator=consolidator,
                 max_grad_norm=max_grad_norm, forward_kwargs=extra_kwargs,
                 return_states=carry_states,
