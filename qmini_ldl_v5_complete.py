@@ -678,9 +678,9 @@ class CausalSinkhornRouter(nn.Module):
             # Each row is one token in the current batch. Row normalization and
             # column-load corrections are applied only to the current timestep.
             q_t = p0[:, t, :]
-            current_load = q_t.detach().mean(dim=0)
             for _ in range(self.sinkhorn_iters):
                 q_t = q_t / q_t.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                current_load = q_t.detach().mean(dim=0)
                 observed = self.rho * running + (1.0 - self.rho) * current_load
                 column_scale = (
                     (1.0 / self.n_experts) / observed.clamp_min(1e-8)
@@ -1020,13 +1020,14 @@ class InductionCopyCircuit(nn.Module):
             outputs.append(self.out_proj(retrieved.to(x.dtype)) * confidence.to(x.dtype))
 
             # Current key/value becomes readable only by subsequent time steps.
-            with torch.no_grad():
-                write = F.one_hot(st["cursor"], self.n_slots).to(st["keys"].dtype)
-                write3 = write.unsqueeze(-1)
-                st["keys"] = st["keys"] * (1.0 - write3) + keys_now[:, t].detach().unsqueeze(1) * write3
-                st["values"] = st["values"] * (1.0 - write3) + values_now[:, t].detach().unsqueeze(1) * write3
-                st["valid"] = st["valid"] | write.bool()
-                st["cursor"] = (st["cursor"] + 1) % self.n_slots
+            # Functional writes keep gradients through the current training chunk;
+            # callers may detach the returned state at their TBPTT boundary.
+            write = F.one_hot(st["cursor"], self.n_slots).to(st["keys"].dtype)
+            write3 = write.unsqueeze(-1)
+            st["keys"] = st["keys"] * (1.0 - write3) + keys_now[:, t].unsqueeze(1) * write3
+            st["values"] = st["values"] * (1.0 - write3) + values_now[:, t].unsqueeze(1) * write3
+            st["valid"] = st["valid"] | write.bool()
+            st["cursor"] = (st["cursor"] + 1) % self.n_slots
 
         out = torch.stack(outputs, dim=1) if outputs else x.new_zeros((batch, 0, self.d_model))
         return out, st
