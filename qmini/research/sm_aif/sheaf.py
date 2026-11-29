@@ -120,6 +120,9 @@ def _metric_or_identity(
         raise ValueError(f"{name} must be finite.")
     if not torch.allclose(metric, metric.T, atol=atol, rtol=rtol):
         raise ValueError(f"{name} must be symmetric.")
+    # The zero-dimensional inner product is vacuously positive-definite.
+    if size == 0:
+        return metric
     _, info = torch.linalg.cholesky_ex(metric)
     if int(info.max().detach().cpu()) != 0:
         raise ValueError(f"{name} must be positive definite.")
