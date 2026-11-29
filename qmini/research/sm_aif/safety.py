@@ -14,8 +14,9 @@ def _validate_action_system(
         not isinstance(nominal_action, torch.Tensor)
         or nominal_action.ndim != 1
         or nominal_action.dtype not in (torch.float32, torch.float64)
+        or nominal_action.numel() < 1
     ):
-        raise TypeError("nominal_action must be a rank-1 float32/float64 tensor.")
+        raise TypeError("nominal_action must be a non-empty rank-1 float32/float64 tensor.")
     if not isinstance(constraint_matrix, torch.Tensor) or constraint_matrix.ndim != 2 or constraint_matrix.shape[1] != nominal_action.numel():
         raise ValueError("constraint_matrix must have shape [n_constraints, action_dim].")
     if not isinstance(lower_bounds, torch.Tensor) or lower_bounds.ndim != 1 or lower_bounds.numel() != constraint_matrix.shape[0]:
