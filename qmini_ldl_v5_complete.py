@@ -643,30 +643,83 @@ class ZAME6Memory(nn.Module):
 
 
 class CausalSinkhornRouter(nn.Module):
-    """Causal top-k router; load feedback is updated only between sequences."""
-    def __init__(self, d_model, n_experts=4, top_k=2, tau=0.35):
+    """Online causal Sinkhorn router with lagged expert-load feedback.
+
+    At timestep t, balancing uses only p(x_t) and a load EMA accumulated through
+    t-1. No reduction over future sequence positions is used. Finite Sinkhorn
+    iterations are approximate, and hard top-k truncation can still produce
+    residual imbalance.
+    """
+    def __init__(
+        self, d_model, n_experts=4, top_k=2, tau=0.35,
+        rho=0.95, sinkhorn_iters=3, bias_lr=0.01,
+    ):
         super().__init__()
         if not 1 <= top_k <= n_experts:
             raise ValueError("top_k must be in [1, n_experts].")
+        if tau <= 0 or not 0.0 <= rho < 1.0 or sinkhorn_iters < 1 or bias_lr < 0:
+            raise ValueError("Invalid Sinkhorn temperature, EMA, iterations or bias LR.")
         self.n_experts, self.top_k, self.tau = n_experts, top_k, tau
+        self.rho, self.sinkhorn_iters, self.bias_lr = rho, sinkhorn_iters, bias_lr
         self.proj = nn.Linear(d_model, n_experts)
         self.register_buffer("expert_bias", torch.zeros(n_experts))
         self.register_buffer("ema_load", torch.full((n_experts,), 1.0 / n_experts))
 
     def forward(self, x):
+        if x.ndim != 3:
+            raise ValueError("CausalSinkhornRouter expects [batch, time, d_model].")
+        batch, steps, _ = x.shape
         logits = self.proj(x).float()
-        p = torch.softmax(logits / self.tau, dim=-1)
-        adjusted = p + self.expert_bias
-        idx = adjusted.topk(self.top_k, dim=-1).indices
-        weight = p.gather(-1, idx)
-        return idx, weight / weight.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        p0 = torch.softmax(logits / self.tau, dim=-1)
+        running = self.ema_load.detach().float().clone()
+        balanced_steps = []
+
+        for t in range(steps):
+            # Each row is one token in the current batch. Row normalization and
+            # column-load corrections are applied only to the current timestep.
+            q_t = p0[:, t, :]
+            current_load = q_t.detach().mean(dim=0)
+            for _ in range(self.sinkhorn_iters):
+                q_t = q_t / q_t.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                observed = self.rho * running + (1.0 - self.rho) * current_load
+                column_scale = (
+                    (1.0 / self.n_experts) / observed.clamp_min(1e-8)
+                ).sqrt().clamp(0.1, 10.0)
+                q_t = q_t * column_scale.unsqueeze(0)
+            q_t = q_t / q_t.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            balanced_steps.append(q_t)
+            # This load is available to t+1, never retroactively to earlier tokens.
+            running = (
+                self.rho * running
+                + (1.0 - self.rho) * q_t.detach().mean(dim=0)
+            )
+
+        q = (
+            torch.stack(balanced_steps, dim=1)
+            if balanced_steps else p0.new_zeros((batch, 0, self.n_experts))
+        )
+        selection_scores = q + self.expert_bias.view(1, 1, -1)
+        indices = selection_scores.topk(self.top_k, dim=-1).indices
+        selected = q.gather(-1, indices)
+        weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+        if self.training and steps:
+            with torch.no_grad():
+                self.ema_load.copy_(running.clamp_min(0.0))
+                self.ema_load.div_(self.ema_load.sum().clamp_min(1e-8))
+        return indices, weights.to(x.dtype)
 
     @torch.no_grad()
     def update_sequence_load(self, indices):
+        """Update hard-load bias once after the complete logical sequence."""
+        if indices.numel() == 0:
+            return
         counts = torch.bincount(indices.reshape(-1), minlength=self.n_experts).float()
-        load = counts / counts.sum().clamp_min(1.0)
-        self.ema_load.mul_(0.95).add_(0.05 * load)
-        self.expert_bias.add_(0.01 * (1.0 / self.n_experts - self.ema_load).sign()).clamp_(-2, 2)
+        target = float(indices.numel()) / float(self.n_experts)
+        observed = counts / counts.sum().clamp_min(1.0)
+        self.expert_bias.add_(
+            self.bias_lr * torch.sign((1.0 / self.n_experts) - observed)
+        ).clamp_(-2.0, 2.0)
 
 
 class ManifoldHyperConnection(nn.Module):
