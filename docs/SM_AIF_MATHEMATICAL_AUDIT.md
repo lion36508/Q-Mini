@@ -128,11 +128,13 @@ Wasserstein and Fisher-Rao geometries are distinct and are not generally identic
 
 References: [Wasserstein and Fisher-Rao geometries](https://www.sciencedirect.com/science/article/abs/pii/S0022247X24003573); [information geometry of Wasserstein statistics](https://link.springer.com/article/10.1007/s41884-024-00139-y).
 
-## 7. Finite causal models versus Bayesian lenses and toposes
+## 7. Finite causal models and discrete Bayesian lenses versus toposes
 
-The finite causal module enumerates a user-specified, topologically ordered discrete DAG. It implements exact joint distributions, marginals, evidence conditioning, and hard interventions do(X=x) by replacing the intervened node's conditional mechanism. Its cost is exponential in the number of nodes and it is a correctness reference for small examples.
+The finite causal module enumerates a user-specified, topologically ordered discrete DAG. It implements exact joint distributions, marginals, evidence conditioning, and hard interventions do(X=x) by replacing the intervened node's conditional mechanism. Its cost is exponential in the number of nodes; an explicit state-count cap now rejects accidental oversized exact enumeration.
 
-This is not a dependent Bayesian lens implementation and not a topos causal model. A Bayesian lens needs a precise category, objects, stochastic channels, disintegration assumptions, and prior-dependent reverse/update maps. A topos model does not implement Pearl's do-calculus merely by interpreting interventions as subobjects; intervention semantics and a soundness argument are still needed.
+The finite Bayesian lens reference stores a categorical prior and a forward stochastic channel p(y|x). It derives the prior-dependent reverse channel p(x|y), marks zero-predictive-probability observations as undefined (rather than fabricating a posterior), and composes two channels only when the second prior equals the first output marginal. Tests check Bayes disintegration, impossible observations, and compositional compatibility.
+
+This is still not a general dependent Bayesian lens in an arbitrary Markov category. It has no dependent object types, measurable-space disintegration, or almost-equality proof machinery. It is also not a topos causal model. A topos model does not implement Pearl's do-calculus merely by interpreting interventions as subobjects; intervention semantics and a soundness argument are still needed.
 
 ## 8. MERA and VSA
 
@@ -176,6 +178,7 @@ Implemented and unit-tested reference components:
 - finite categorical variational/expected free-energy terms;
 - entropic discrete Sinkhorn transport;
 - exact small discrete causal DAG interventions;
+- finite categorical Bayesian disintegration and prior-compatible lens composition;
 - bipolar MAP VSA primitives;
 - finite-support Esscher-tilted compound-Poisson sampling;
 - one-neuron e-prop-style eligibility update;
@@ -186,7 +189,7 @@ Not implemented or not yet validated:
 - a Poisson tensor with a proved Jacobi identity and a structure-preserving time integrator;
 - hierarchical Active Inference, full policy selection, and a coupled online agent;
 - exact unregularized W2 solver and any derived TUR information bound;
-- dependent Bayesian lenses and topos causal inference;
+- general dependent Bayesian lenses in arbitrary Markov categories and topos causal inference;
 - MERA integration and measured compression;
 - general/infinite-activity Lévy processes and a full recurrent e-prop-trained network;
 - a complete nonlinear CLBF-QP safety controller;
