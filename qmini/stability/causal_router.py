@@ -211,6 +211,20 @@ class CausalSinkhornRouter(nn.Module):
             raise ValueError("CausalRouterState ema_col_load has wrong shape.")
         if previous_load is not None and previous_load.shape != (self.n_experts,):
             raise ValueError("CausalRouterState previous_step_load has wrong shape.")
+        if not bool(torch.isfinite(ema).all()) or bool((ema < 0).any()):
+            raise ValueError("CausalRouterState ema_col_load must be finite and non-negative.")
+        if previous_load is not None and (
+            not bool(torch.isfinite(previous_load).all()) or bool((previous_load < 0).any())
+        ):
+            raise ValueError("CausalRouterState previous_step_load must be finite and non-negative.")
+        if not torch.isclose(ema.sum(), ema.new_tensor(1.0), atol=1e-4, rtol=1e-4):
+            raise ValueError("CausalRouterState ema_col_load must sum to 1.0.")
+        if previous_load is not None and not torch.isclose(
+            previous_load.sum(), previous_load.new_tensor(1.0), atol=1e-4, rtol=1e-4
+        ):
+            raise ValueError("CausalRouterState previous_step_load must sum to 1.0.")
+        if not bool(torch.isfinite(logits).all()):
+            raise ValueError("router logits must be finite.")
 
         # Token-local normalized affinities. No reduction ever spans time.
         logits32 = logits.float()
