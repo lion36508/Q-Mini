@@ -391,8 +391,11 @@ class GroupLiquidLinear(nn.Linear):
     """Group-64 5-symbol fake-quantized linear with a straight-through estimator."""
     def __init__(self, in_features, out_features, bias=True, group_size=64):
         super().__init__(in_features, out_features, bias=bias)
+        if group_size < 1:
+            raise ValueError("group_size must be positive.")
         self.group_size = group_size
         self.weight._is_5sym = True
+        self.weight._group_size = int(group_size)
 
     def forward(self, x):
         q, _, _ = quantize_5sym_group64(self.weight, self.group_size)
@@ -1493,7 +1496,10 @@ class Muon5Sym(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure=None):
-        loss = closure() if closure is not None else None
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         for group in self.param_groups:
             lr, wd = group["lr"], group["weight_decay"]
             for p in group["params"]:
@@ -1515,8 +1521,11 @@ class Muon5Sym(torch.optim.Optimizer):
                     # A 5-symbol parameter cannot leap across several codebook
                     # cells in one optimizer update.
                     if getattr(p, "_is_5sym", False):
-                        _, _, group_scale = quantize_5sym_group64(p, group_size=64)
-                        elem_scale = group_scale.expand(-1, -1, 64).reshape(p.shape[0], -1)[:, :p.shape[1]]
+                        group_size = int(getattr(p, "_group_size", 64))
+                        _, _, group_scale = quantize_5sym_group64(p, group_size=group_size)
+                        elem_scale = group_scale.expand(
+                            -1, -1, group_size
+                        ).reshape(p.shape[0], -1)[:, :p.shape[1]]
                         delta = torch.maximum(torch.minimum(delta, 0.24 * elem_scale), -0.24 * elem_scale)
                     p.add_(-delta.to(p.dtype))
                 else:
