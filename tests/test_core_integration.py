@@ -15,6 +15,7 @@ from qmini.core import (
     SinkhornSharedRoutedMoE,
     compute_lyapunov_ftle,
     sparsemax,
+    project_birkhoff,
 )
 
 
@@ -374,3 +375,59 @@ def test_ldl_copy_gate_rejects_non_probability_rows() -> None:
     tokens = torch.randint(0, cfg.vocab_size, (1, 4))
     with torch.inference_mode(), pytest.raises(ValueError, match="finite, non-negative"):
         model(tokens, n_loops=2)
+
+
+def test_birkhoff_refinement_is_independent_per_token() -> None:
+    torch.manual_seed(113)
+    logits = torch.randn(2, 12, 4, 4)
+    perturbed = logits.clone()
+    perturbed[:, 6:] = torch.randn_like(perturbed[:, 6:]) * 80.0
+    original_mix = project_birkhoff(logits, max_iter=8, tolerance=1e-6)
+    changed_mix = project_birkhoff(perturbed, max_iter=8, tolerance=1e-6)
+    torch.testing.assert_close(
+        original_mix[:, :6], changed_mix[:, :6], atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        original_mix.sum(dim=-1), torch.ones_like(original_mix.sum(dim=-1)),
+        atol=2e-5, rtol=2e-5,
+    )
+    torch.testing.assert_close(
+        original_mix.sum(dim=-2), torch.ones_like(original_mix.sum(dim=-2)),
+        atol=2e-5, rtol=2e-5,
+    )
+
+
+def test_silent_loop_early_exit_is_independent_per_token() -> None:
+    engine = SilentThinkingEngine(
+        d_model=16,
+        max_loops=6,
+        tbptt_k=2,
+        kappa_budget=0.1,
+        max_state_norm=20.0,
+    ).eval()
+    with torch.no_grad():
+        for projection in engine.workspace.module_projections:
+            projection.weight.zero_()
+            if projection.bias is not None:
+                projection.bias.zero_()
+        engine.field.U_J.zero_()
+        engine.field.V_J.zero_()
+        engine.field.D_R.zero_()
+        engine.field.input_projection.weight.zero_()
+        engine.field.input_projection.bias.zero_()
+        engine.field.input_projection.weight[0, 0] = 10.0
+        engine.field.input_gate.fill_(1.0)
+        engine.tau_projection.weight.zero_()
+        engine.tau_projection.bias.zero_()
+        engine.uncertainty_projection.weight.zero_()
+        engine.uncertainty_projection.bias.fill_(-10.0)
+        engine.halt_projection.weight.zero_()
+        engine.halt_projection.bias.zero_()
+
+    anchor = torch.zeros(1, 2, 16)
+    anchor[:, 1, 0] = 10.0
+    together = engine(anchor, n_loops=6, deterministic=True)
+    alone = engine(anchor[:, :1], n_loops=6, deterministic=True)
+    torch.testing.assert_close(
+        together["state"][:, :1], alone["state"], atol=1e-6, rtol=1e-6
+    )
