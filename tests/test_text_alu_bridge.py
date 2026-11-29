@@ -6,6 +6,7 @@ from qmini.neuro_symbolic.text_alu_bridge import (
     ALUError,
     ALUOperation,
     ExactALU,
+    ExactRegisterFile,
     NumberParseError,
     RegisterCapacityError,
     TextALUNumberBridge,
@@ -173,3 +174,39 @@ def test_exact_formatter_uses_finite_decimal_when_available_and_fraction_otherwi
 
     assert finite.formatted == "0.025"
     assert repeating.formatted == "1/3"
+
+
+def test_r0_r31_register_file_binds_numbers_and_writes_exact_alu_results():
+    prompt = "A shop has 78493 boxes and each one costs 91284 rupees."
+    registers = ExactRegisterFile.from_prompt(prompt)
+    alu = ExactALU()
+
+    result = registers.execute(alu, "MUL", "R0", "R1", dst="R2")
+    assert result.value == 7165155012
+    assert registers.read("R2") == Fraction(7165155012)
+    assert registers.as_dict() == {
+        "R0": "78493",
+        "R1": "91284",
+        "R2": "7165155012",
+    }
+
+
+def test_register_file_rejects_invalid_names_empty_reads_and_out_of_range_writes():
+    registers = ExactRegisterFile(capacity=4)
+    with pytest.raises(KeyError, match="empty"):
+        registers.read("R0")
+    with pytest.raises(KeyError, match="Invalid register"):
+        registers.write("REG0", 1)
+    with pytest.raises(KeyError, match="outside"):
+        registers.write("R4", 1)
+    with pytest.raises(TypeError, match="int, Decimal, Fraction or bool"):
+        registers.write("R1", 1.25)
+
+
+def test_register_file_requires_numeric_registers_for_alu_operands():
+    registers = ExactRegisterFile()
+    registers.write("R0", 2)
+    registers.write("R1", 2)
+    registers.execute(ExactALU(), "EQ", "R0", "R1", dst="R2")
+    with pytest.raises(ALUError, match="Boolean comparison results"):
+        registers.execute(ExactALU(), "ADD", "R2", "R0")
