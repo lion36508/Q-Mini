@@ -268,3 +268,31 @@ Do not merge the full pasted program. Repair and prove one safety contract at a 
 DLS-6 has research-worthy ideas, and several component identities are useful. However, the pasted implementation is **not 100% bug-free** and should not be treated as a safe runnable replacement for Q-Mini. The highest-priority defects are the reversed VAH-CS gradient projection, the one-token re-query path that can read a longer context's final state, and missing interior-EOS resets in the chunked causal convolution.
 
 This document is a static audit record. It does not claim the pasted file has been executed, does not claim large-scale training was performed, and does not add the prototype to the active model. The existing attention-free, from-scratch repository architecture remains unchanged.
+
+
+## 7. Textbook-root and nomenclature checks
+
+Some names invoke stronger mathematical frameworks than the equations actually implement:
+
+- **Pontryagin Maximum Principle:** the POCCG code contains a scalar budget penalty and projected dual update. It does not implement a costate trajectory, Hamiltonian maximization/minimization condition, transversality/boundary conditions, or a proof of optimal control. “Primal-dual compute-budget controller” is a more accurate current label.
+- **Matrix-based Renyi entropy:** the dual-Gram trace identity is a valid Renyi-2/effective-rank calculation under its normalization. It does not automatically become a Tishby mutual-information bottleneck without a specified stochastic encoder/channel and an objective or bound for the relevant mutual informations.
+- **Riemannian natural gradient:** a diagonal positive preconditioner defines a local metric approximation only after the metric convention is fixed. Applying a nonlinear Newton-Schulz matrix transform afterward changes the update direction; it is not a proof of natural-gradient or Bregman descent.
+- **Langevin/Fokker-Planck:** the code's adaptive discrete optimizer is a heuristic noisy optimizer, not a demonstrated solution of the stated SDE or its stationary Fokker-Planck equation.
+- **Haar wavelet / renormalization group:** the half-sum/half-difference pair has an exact reconstruction identity, but without the orthonormal Haar scaling and a defined multi-scale coarse-graining/flow construction it should be called causal average-detail lifting, not a full Haar renormalization-group flow.
+- **Helmholtz wake-sleep:** the pasted sleep routine uses replay gradients, contrastive gradient manipulation, and a post-update anchor check. It does not by itself define a recognition/generative model pair or a textbook wake/sleep variational objective. The name should not be used as evidence that those derivations are implemented.
+
+These terminology distinctions are not merely cosmetic. They determine which theorems, invariants, and convergence results can legitimately be applied.
+
+## 8. Verification matrix required for any future implementation PR
+
+| Area | Minimum acceptance evidence |
+|---|---|
+| Prefix memory | Full-sequence vs every-prefix equality; one-token read from long-context state; cache-position metadata tests |
+| Convolution | Full vs chunked forward and gradient parity; EOS at every chunk offset; kernel-size and cache validation |
+| Halting/controller | Per-token executed-step instrumentation; realized compute budget distribution; controller stability under noise |
+| MR-VIB | Dual-Gram identity tests; entropy bounds; explicit statement that this is an effective-rank penalty unless a variational MI bound is added |
+| Optimizer/Q2 | Exact codebook/bit-budget tests; shadow residual conservation; checkpoint-resume parity; metric-aware update tests |
+| Langevin | Analytic quadratic-potential stationary-distribution tests; correct diffusion/mobility relation; temperature endpoint tests |
+| Sleep | Correct projection sign under actual preconditioner; finite-value fail-closed behavior; mode restoration; optimizer rollback; cumulative anchor policy |
+| End-to-end | Existing repository suite, small overfit/learning proof, longer run with interruption/resume, ablations, and measured latency/RAM on target devices |
+
