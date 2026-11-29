@@ -1927,11 +1927,36 @@ def train_one_batch(
         should_step = healer.check_and_heal(
             model, optimizer, float(output["loss"].detach()), float(grad_norm.detach())
         )
+    post_step_finite = True
     if should_step:
         if consolidator is not None:
             consolidator.accumulate_fisher(model)
         optimizer.step()
-        if healer is not None:
+        post_step_finite = all(
+            bool(torch.isfinite(parameter.detach()).all())
+            for parameter in model.parameters()
+        )
+        if post_step_finite:
+            for optimizer_state in optimizer.state.values():
+                for state_value in optimizer_state.values():
+                    if torch.is_tensor(state_value) and (
+                        state_value.is_floating_point() or state_value.is_complex()
+                    ):
+                        if not bool(torch.isfinite(state_value).all()):
+                            post_step_finite = False
+                            break
+                if not post_step_finite:
+                    break
+        if not post_step_finite:
+            if healer is not None:
+                healer.rollback_unhealthy_update(model, optimizer)
+            else:
+                optimizer.zero_grad(set_to_none=True)
+                raise FloatingPointError(
+                    "Optimizer step produced non-finite model parameters or optimizer state."
+                )
+            should_step = False
+        elif healer is not None:
             healer.commit_healthy_state(model, optimizer)
     optimizer.zero_grad(set_to_none=True)
     metrics = {
@@ -1939,6 +1964,7 @@ def train_one_batch(
         "ce_loss": float(output["ce_loss"].detach()),
         "grad_norm": float(grad_norm.detach()),
         "updated": bool(should_step),
+        "post_step_finite": bool(post_step_finite),
     }
     if return_states:
         # A rejected/non-finite update must not advance the caller's recurrent
@@ -2431,6 +2457,14 @@ class AutoHealCircuitBreaker:
         """Commit the post-optimizer state as the latest rollback target."""
         self.snapshot_model = _cpu_tree(model.state_dict())
         self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
+
+    def rollback_unhealthy_update(self, model, optimizer):
+        """Immediately restore the last healthy snapshot after a bad optimizer step."""
+        model.load_state_dict(self.snapshot_model)
+        optimizer.load_state_dict(self.snapshot_optimizer)
+        for group in optimizer.param_groups:
+            group["lr"] *= 0.5
+        self.skips = 0
 
     def check_and_heal(self, model, optimizer, loss_val, grad_norm):
         """Check a pending update; call commit_healthy_state after an accepted optimizer step."""
