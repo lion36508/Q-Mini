@@ -15,7 +15,7 @@ import random
 import struct
 import zlib
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 import numpy as np
 import torch
@@ -1525,6 +1525,101 @@ def train_one_batch(
         "ce_loss": float(output["ce_loss"].detach()),
         "grad_norm": float(grad_norm.detach()),
         "updated": bool(should_step),
+    }
+
+
+
+def train_stream(
+    model: QMiniLDLv5,
+    optimizer: torch.optim.Optimizer,
+    batches: Iterable[Any],
+    *,
+    start_step: int = 0,
+    max_steps: Optional[int] = None,
+    scheduler: Optional[Any] = None,
+    shield: Optional[FastTwoPassPCGradShield] = None,
+    healer: Optional[AutoHealCircuitBreaker] = None,
+    max_grad_norm: float = 1.0,
+    checkpoint_path: Optional[str | Path] = None,
+    checkpoint_every: int = 100,
+    checkpoint_metadata: Optional[dict[str, Any]] = None,
+    forward_kwargs_fn: Optional[Callable[[Any, int], dict[str, Any]]] = None,
+):
+    """Train batches until exhaustion or the caller-selected step count.
+
+    There is no built-in maximum-step ceiling. Set max_steps=None to consume
+    the supplied iterable completely (including an infinite/repeating stream).
+    A checkpoint is atomically written every checkpoint_every steps and at
+    normal completion. A graceful KeyboardInterrupt saves once before re-raising.
+    Batches may be (input_ids, targets), (input_ids, targets, eos_mask), or a
+    mapping with input_ids/targets and optional eos_mask/forward_kwargs keys.
+    """
+    if start_step < 0:
+        raise ValueError("start_step must be non-negative.")
+    if max_steps is not None and max_steps < 1:
+        raise ValueError("max_steps must be positive or None.")
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be non-negative.")
+    step = int(start_step)
+    successful_updates = 0
+    processed = 0
+    last_metrics = None
+
+    def _save():
+        if checkpoint_path is not None:
+            save_ldl_checkpoint(
+                checkpoint_path, model, optimizer, scheduler, healer,
+                step=step, metadata=checkpoint_metadata,
+            )
+
+    try:
+        for batch in batches:
+            if max_steps is not None and processed >= max_steps:
+                break
+            if isinstance(batch, Mapping):
+                if "input_ids" not in batch or "targets" not in batch:
+                    raise ValueError("Mapping batches require input_ids and targets.")
+                input_ids = batch["input_ids"]
+                targets = batch["targets"]
+                eos_mask = batch.get("eos_mask")
+                extra_kwargs = dict(batch.get("forward_kwargs") or {})
+            elif isinstance(batch, (tuple, list)) and len(batch) in (2, 3):
+                input_ids, targets = batch[0], batch[1]
+                eos_mask = batch[2] if len(batch) == 3 else None
+                extra_kwargs = {}
+            else:
+                raise TypeError("Unsupported batch; use a mapping or 2/3-item tuple.")
+
+            if forward_kwargs_fn is not None:
+                callback_kwargs = forward_kwargs_fn(batch, step + 1)
+                if callback_kwargs is not None:
+                    extra_kwargs.update(callback_kwargs)
+
+            metrics = train_one_batch(
+                model, optimizer, input_ids, targets, eos_mask=eos_mask,
+                shield=shield, healer=healer, max_grad_norm=max_grad_norm,
+                forward_kwargs=extra_kwargs,
+            )
+            step += 1
+            processed += 1
+            if metrics["updated"]:
+                successful_updates += 1
+                if scheduler is not None:
+                    scheduler.step()
+            last_metrics = metrics
+            if checkpoint_path is not None and checkpoint_every and step % checkpoint_every == 0:
+                _save()
+    except KeyboardInterrupt:
+        _save()
+        raise
+
+    _save()
+    return {
+        "step": step,
+        "processed_batches": processed,
+        "successful_updates": successful_updates,
+        "last_metrics": last_metrics,
+        "checkpoint_path": None if checkpoint_path is None else str(checkpoint_path),
     }
 
 
