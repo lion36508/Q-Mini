@@ -334,6 +334,28 @@ def test_qma6_archive_roundtrip_bit_budget_and_crc(tmp_path):
     else:
         raise AssertionError("QMA6 corruption was not detected")
 
+    header_archive = tmp_path / "header-corrupt.qma"
+    valid_bytes = bytearray(save_bytes := (tmp_path / "valid-header.qma").read_bytes()) if (tmp_path / "valid-header.qma").exists() else None
+    save_qma_v2(
+        header_archive, model, config={"name": "ldl-v5-test"}, tokenizer_bytes=b"tok-bytes"
+    )
+    raw = bytearray(header_archive.read_bytes())
+    header_len = int.from_bytes(raw[4:8], "little")
+    header_start, header_end = 8, 8 + header_len
+    header = raw[header_start:header_end]
+    marker_bytes = b"ldl-v5-test"
+    offset = header.find(marker_bytes)
+    assert offset >= 0
+    header[offset] = ord("x")
+    raw[header_start:header_end] = header
+    header_archive.write_bytes(raw)
+    try:
+        load_qma_v2(header_archive)
+    except ValueError as exc:
+        assert "CRC32 checksum mismatch" in str(exc)
+    else:
+        raise AssertionError("QMA6 header metadata corruption was not detected")
+
 
 
 def test_induction_copy_is_causal_and_streaming_exact():
