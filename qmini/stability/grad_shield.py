@@ -207,7 +207,7 @@ class LossSpikeCircuitBreaker:
             reject, reason = True, "non_finite_loss"
         elif not math.isfinite(grad):
             reject, reason = True, "non_finite_grad_norm"
-        elif self.healthy_steps >= self.warmup_steps:
+        elif self.healthy_steps > 0 and self.healthy_steps >= self.warmup_steps:
             z_score = (loss - self.mean) / math.sqrt(self.variance + 1e-6)
             if z_score > self.z_thresh:
                 reject, reason = True, f"loss_spike_z={z_score:.3f}"
