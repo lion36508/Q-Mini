@@ -107,3 +107,20 @@ def test_compound_poisson_rejects_invalid_mark_mass():
             torch.tensor([0.2, 0.2]),
             torch.zeros(2),
         )
+
+
+
+def test_compound_poisson_sampler_has_explicit_event_allocation_cap():
+    with pytest.raises(ValueError, match="max_events"):
+        sample_tilted_compound_poisson(
+            initial_state=0.0,
+            drift=0.0,
+            diffusion_scale=0.0,
+            time_horizon=10.0,
+            base_intensity=10.0,
+            mark_values=torch.tensor([-1.0, 1.0]),
+            base_mark_probabilities=torch.tensor([0.5, 0.5]),
+            tilt_values=torch.zeros(2),
+            max_events=5,
+            generator=torch.Generator().manual_seed(1),
+        )
