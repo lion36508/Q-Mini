@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -122,6 +123,23 @@ def test_causal_sinkhorn_router_zero_future_leak_and_stream_parity() -> None:
     assert float(load.max()) <= 0.38
     assert abs(float(load.sum()) - 1.0) < 1e-6
 
+
+
+def test_causal_router_load_bias_uses_normalized_fraction_target() -> None:
+    router = CausalSinkhornRouter(
+        d_model=16, n_experts=4, top_k=2, gamma_b=0.1
+    )
+    router.update_load_bias(torch.full((4,), 0.25))
+    torch.testing.assert_close(router.expert_bias, torch.zeros(4))
+    router.update_load_bias(torch.tensor([0.40, 0.20, 0.20, 0.20]))
+    torch.testing.assert_close(
+        router.expert_bias,
+        torch.tensor([-0.1, 0.1, 0.1, 0.1]),
+        atol=1e-6,
+        rtol=0.0,
+    )
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        router.update_load_bias(torch.tensor([0.5, 0.5, 0.5, 0.5]))
 
 def test_task_first_grad_shield_resolves_conflict_and_caps_norm() -> None:
     parameter = nn.Parameter(torch.tensor([1.0, -2.0, 3.0, 0.5]))
