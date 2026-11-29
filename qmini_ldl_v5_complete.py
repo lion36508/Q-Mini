@@ -903,6 +903,7 @@ class CellularSheafConsistency(nn.Module):
     """Energy-decreasing graph consistency update over parallel stream views."""
     def __init__(self, d_model: int, d_edge: int = 32, n_steps: int = 2):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
         d_edge = _positive_int(d_edge, "d_edge")
         n_steps = _positive_int(n_steps, "n_steps")
         self.d_model = d_model
@@ -950,6 +951,7 @@ class PyramidalDendriticSparseFFN(nn.Module):
         super().__init__()
         d_model = _positive_int(d_model, "d_model")
         d_hidden = _positive_int(d_hidden, "d_hidden")
+        self.d_model = d_model
         if not math.isfinite(float(sparsity)) or not 0.0 <= sparsity <= 1.0:
             raise ValueError("sparsity must be finite and in [0, 1].")
         self.basal = GroupLiquidLinear(d_model, d_hidden)
@@ -960,8 +962,12 @@ class PyramidalDendriticSparseFFN(nn.Module):
         self.sparsity = float(sparsity)
 
     def forward(self, x, context=None):
-        basal = self.basal(x)
+        if x.ndim < 2 or x.shape[-1] != self.d_model:
+            raise ValueError("Dendritic FFN input must have last dimension d_model.")
         ctx = x if context is None else context
+        if ctx.shape != x.shape:
+            raise ValueError("Dendritic FFN context must match the input shape.")
+        basal = self.basal(x)
         apical = self.apical(ctx)
         gate = torch.sigmoid(2.0 * (apical * torch.tanh(basal) - 0.1))
         z = F.relu(basal).square() * (1.0 + F.softplus(self.gain) * gate)
@@ -1004,6 +1010,7 @@ class TrainableScratchpadALU(nn.Module):
     OPS = ("ADD", "SUB", "MUL", "DIV", "MOD", "POW", "SQRT", "EQ", "LT", "GT")
     def __init__(self, d_model, n_slots=32):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
         self.n_slots = _positive_int(n_slots, "n_slots")
         self.op = nn.Linear(d_model, len(self.OPS))
         self.src1 = nn.Linear(d_model, n_slots)
@@ -1303,13 +1310,14 @@ class GlobalWorkspaceBridge(nn.Module):
             raise ValueError("Global workspace requires at least one active module.")
         if any(index >= self.max_modules for index, _ in active):
             raise ValueError("More modules supplied than workspace capacity.")
-        shapes = [tuple(value.shape) for _, value in active]
-        if (
-            any(not torch.is_tensor(value) or value.ndim < 2 or value.shape[-1] != self.d_model
-                for _, value in active)
-            or any(shape != shapes[0] for shape in shapes[1:])
+        if any(
+            not torch.is_tensor(value) or value.ndim < 2 or value.shape[-1] != self.d_model
+            for _, value in active
         ):
-            raise ValueError("All active workspace streams must share shape [..., d_model].")
+            raise ValueError("All workspace streams must be tensors with last dimension d_model.")
+        shapes = [tuple(value.shape) for _, value in active]
+        if any(shape != shapes[0] for shape in shapes[1:]):
+            raise ValueError("All active workspace streams must share the same [..., d_model] shape.")
         normalized = [self.norms[index](value) for index, value in active]
         scores = torch.cat([self.salience(value) for value in normalized], dim=-1) / 0.7
         weights = exact_sparsemax(scores, dim=-1)
