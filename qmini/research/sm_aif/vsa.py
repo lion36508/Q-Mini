@@ -6,6 +6,8 @@ import torch
 def _require_bipolar(name: str, value: torch.Tensor) -> None:
     if not isinstance(value, torch.Tensor) or not value.is_floating_point():
         raise TypeError(f"{name} must be a floating-point tensor.")
+    if value.numel() < 1:
+        raise ValueError(f"{name} must contain at least one symbol.")
     if not torch.isfinite(value).all():
         raise ValueError(f"{name} must be finite.")
     if not torch.all(torch.abs(value) == 1):
@@ -95,6 +97,8 @@ def cosine_similarity(query: torch.Tensor, memories: torch.Tensor) -> torch.Tens
         or not isinstance(memories, torch.Tensor)
         or query.ndim != 1
         or memories.ndim != 2
+        or query.numel() < 1
+        or memories.shape[0] < 1
         or memories.shape[1] != query.numel()
     ):
         raise ValueError("Expected query [D] and memories [M,D].")
