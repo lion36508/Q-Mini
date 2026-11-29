@@ -253,7 +253,7 @@ def save_qma_v2(
             raise ValueError(f"Cannot export non-finite tensor {name} to QMA6.")
         if name in quantized_names and cpu.ndim == 2:
             group = quantized_names[name]
-            q_deq, codes, scales = quantize_5sym_group64(cpu, group_size=group)
+            _, codes, scales = quantize_5sym_group64(cpu, group_size=group)
             # Drop only per-row padding code cells; scale metadata still has one
             # entry for every actual row/group pair.
             per_row_codes = []
