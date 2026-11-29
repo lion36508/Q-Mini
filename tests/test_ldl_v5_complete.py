@@ -2103,3 +2103,26 @@ def test_zero_advantage_grpo_batch_does_not_trigger_weight_decay():
     assert result["updated"] is False
     for name, value in model.state_dict().items():
         assert torch.equal(value, before[name])
+
+
+
+def test_nonfinite_all_padding_batch_still_triggers_circuit_breaker_rollback():
+    from qmini_ldl_v5_complete import AutoHealCircuitBreaker, QMiniLDLv5, train_one_batch
+
+    torch.manual_seed(211)
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    healer = AutoHealCircuitBreaker(model, optimizer, warmup=0, max_skips=1)
+    with torch.no_grad():
+        model.embedding.weight[0, 0] = float("nan")
+    ids = torch.zeros(1, 4, dtype=torch.long)
+    labels = torch.full_like(ids, -100)
+    result = train_one_batch(
+        model, optimizer, ids, labels, healer=healer
+    )
+    assert result["updated"] is False
+    assert torch.isfinite(model.embedding.weight).all()
+    assert optimizer.param_groups[0]["lr"] == 0.005
