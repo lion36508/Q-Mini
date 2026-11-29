@@ -2278,6 +2278,16 @@ class FisherSleepConsolidator:
         if not isinstance(new_gradients, Mapping):
             raise TypeError("new_gradients must map parameter names to tensors.")
         named_modules = dict(model.named_modules())
+        quantized_names = {
+            (f"{module_name}.weight" if module_name else "weight")
+            for module_name, module in named_modules.items()
+            if isinstance(module, GroupLiquidLinear)
+        }
+        unknown_names = set(new_gradients).difference(quantized_names)
+        if unknown_names:
+            raise ValueError(
+                f"Sleep gradients contain non-quantized or unknown parameters: {sorted(unknown_names)}."
+            )
         committed = 0
         visited = 0
         for module_name, module in named_modules.items():
