@@ -95,10 +95,10 @@ def test_all_padding_batch_has_no_auxiliary_training_signal():
     targets = torch.full_like(ids, -100)
     out = model(ids, targets=targets)
     assert torch.isfinite(out["loss"])
-    assert float(out["ce_loss"]) == 0.0
-    assert float(out["z_loss"]) == 0.0
-    assert float(out["mtp_loss"]) == 0.0
-    assert float(out["loss"]) == 0.0
+    assert float(out["ce_loss"].detach()) == 0.0
+    assert float(out["z_loss"].detach()) == 0.0
+    assert float(out["mtp_loss"].detach()) == 0.0
+    assert float(out["loss"].detach()) == 0.0
     out["loss"].backward()
 
 
@@ -328,3 +328,89 @@ def test_qma6_archive_roundtrip_bit_budget_and_crc(tmp_path):
         pass
     else:
         raise AssertionError("QMA6 corruption was not detected")
+
+
+
+def test_induction_copy_is_causal_and_streaming_exact():
+    from qmini_ldl_v5_complete import InductionCopyCircuit
+
+    torch.manual_seed(41)
+    circuit = InductionCopyCircuit(32, n_slots=8).eval()
+    x = torch.randn(2, 7, 32)
+    x[:, 2] = x[:, 0]
+    full, state_full = circuit(x)
+    assert torch.allclose(full[:, 0], torch.zeros_like(full[:, 0]))
+    assert full[:, 2].norm(dim=-1).min() > 0.0
+
+    altered = x.clone()
+    altered[:, 5:] = torch.randn_like(altered[:, 5:])
+    changed, _ = circuit(altered)
+    assert torch.allclose(full[:, :5], changed[:, :5], atol=1e-6)
+
+    left, state = circuit(x[:, :3])
+    right, state = circuit(x[:, 3:], state=state)
+    assert torch.allclose(full, torch.cat((left, right), dim=1), atol=1e-6)
+    assert torch.equal(state_full["cursor"], state["cursor"])
+    assert torch.equal(state_full["valid"], state["valid"])
+
+
+def test_induction_copy_eos_hard_resets_memory():
+    from qmini_ldl_v5_complete import InductionCopyCircuit
+
+    circuit = InductionCopyCircuit(16, n_slots=4).eval()
+    x = torch.randn(1, 4, 16)
+    x[:, 1] = x[:, 0]
+    eos = torch.zeros(1, 4, dtype=torch.bool)
+    eos[:, 1] = True
+    output, state = circuit(x, eos_mask=eos)
+    # EOS clears before reading, so the repeated key cannot retrieve the pre-EOS slot.
+    assert torch.allclose(output[:, 1], torch.zeros_like(output[:, 1]))
+    assert state["valid"].any()
+
+
+def test_global_workspace_uses_sparsemax_simplex_weights():
+    from qmini_ldl_v5_complete import GlobalWorkspaceBridge
+
+    workspace = GlobalWorkspaceBridge(32, max_modules=3)
+    modules = [torch.randn(2, 5, 32) for _ in range(3)]
+    fused, weights = workspace(modules)
+    assert fused.shape == modules[0].shape
+    assert torch.isfinite(fused).all() and torch.isfinite(weights).all()
+    assert torch.all(weights >= 0)
+    assert torch.allclose(weights.sum(dim=-1), torch.ones(2, 5), atol=1e-5)
+
+
+def test_fourier_numerical_encoder_handles_extreme_float64_values():
+    from qmini_ldl_v5_complete import FourierNumericalEncoder
+
+    encoder = FourierNumericalEncoder(24)
+    values = torch.tensor([987654321.0 * 123456.0, 0.0, -1e15], dtype=torch.float64)
+    valid = torch.tensor([True, True, False])
+    encoded = encoder(values, valid)
+    assert encoded.shape == (3, 24)
+    assert torch.isfinite(encoded).all()
+
+
+def test_nano_2m_preset_is_64_slot_attention_free_shape():
+    model = QMiniLDLv5.nano_2m()
+    assert model.vocab_size == 4096
+    assert model.d_model == 160
+    assert model.memory.n_epi_slots == 64
+    assert model.induction.n_slots == 64
+    assert 1_800_000 <= model.parameter_count <= 2_600_000
+
+
+def test_full_model_streaming_prefix_matches_batched_execution():
+    torch.manual_seed(53)
+    model = QMiniLDLv5(
+        vocab_size=48, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=8, max_loops=1, chunk_size=3,
+    ).eval()
+    ids = torch.randint(0, 48, (1, 9))
+    with torch.no_grad():
+        whole = model(ids, n_loops=1)
+        first = model(ids[:, :4], n_loops=1)
+        second = model(ids[:, 4:], states=first["states"], n_loops=1)
+    assert torch.allclose(whole["logits"][:, 4:], second["logits"], atol=2e-5)
+    assert torch.equal(whole["states"]["induction"]["cursor"],
+                       second["states"]["induction"]["cursor"])
