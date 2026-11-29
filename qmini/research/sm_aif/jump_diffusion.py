@@ -26,6 +26,7 @@ def sample_tilted_compound_poisson(
     tilt_values: torch.Tensor,
     *,
     generator: torch.Generator | None = None,
+    max_events: int = 1_000_000,
 ) -> CompoundPoissonJumpSample:
     """Sample a finite-activity Esscher-tilted compound-Poisson jump diffusion.
 
@@ -50,6 +51,8 @@ def sample_tilted_compound_poisson(
             raise ValueError(f"{name} must be a finite scalar.")
     if diffusion_scale < 0 or time_horizon < 0 or base_intensity < 0:
         raise ValueError("diffusion_scale, time_horizon and base_intensity must be non-negative.")
+    if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 1:
+        raise ValueError("max_events must be a positive integer.")
 
     if (
         not isinstance(mark_values, torch.Tensor)
@@ -97,6 +100,11 @@ def sample_tilted_compound_poisson(
     expected_count = tilted_intensity * time_horizon
     if not torch.isfinite(tilted_intensity) or not torch.isfinite(expected_count):
         raise ValueError("Tilted event rate overflowed; reduce the tilt or base intensity.")
+    if float(expected_count.detach().cpu()) > max_events:
+        raise ValueError(
+            f"Expected event count exceeds max_events={max_events}; "
+            "reduce the time horizon/intensity/tilt or raise the explicit cap."
+        )
 
     count_tensor = torch.poisson(expected_count, generator=generator)
     count = int(count_tensor.detach().cpu())
@@ -121,6 +129,8 @@ def sample_tilted_compound_poisson(
         + mark_values.new_tensor(diffusion_scale * math.sqrt(time_horizon)) * brownian
         + marks.sum()
     )
+    if not torch.isfinite(terminal):
+        raise ValueError("The sampled terminal state overflowed the supported dtype.")
     return CompoundPoissonJumpSample(
         terminal_state=terminal,
         event_times=event_times,
