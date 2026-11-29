@@ -439,12 +439,16 @@ def test_causal_sinkhorn_router_prefix_independence_and_load_balance():
     assert torch.equal(router.ema_load, load_before)
 
     router.train()
+    ema_before = router.ema_load.clone()
     idx, weights = router(x)
     assert torch.isfinite(weights).all()
-    assert torch.allclose(router.ema_load.sum(), torch.tensor(1.0), atol=1e-5)
-    assert torch.all(router.ema_load >= 0)
+    # Per-loop routing does not commit future-token aggregates to module state.
+    assert torch.equal(router.ema_load, ema_before)
     old_bias = router.expert_bias.clone()
     router.update_sequence_load(idx)
+    assert torch.isfinite(router.ema_load).all()
+    assert torch.allclose(router.ema_load.sum(), torch.tensor(1.0), atol=1e-5)
+    assert torch.all(router.ema_load >= 0)
     assert torch.isfinite(router.expert_bias).all()
     assert torch.all(router.expert_bias.abs() <= 2.0)
     assert not torch.isnan(old_bias).any()
