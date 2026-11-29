@@ -34,12 +34,14 @@ def build_graph_sheaf_coboundary(
         if any(isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in dims):
             raise ValueError(f"{name} must contain positive integers.")
 
+    if not edges:
+        return torch.zeros((0, sum(vertex_stalk_dims)), dtype=torch.get_default_dtype())
     reference = next(
         (matrix for pair in zip(tail_restrictions, head_restrictions) for matrix in pair),
         None,
     )
     if reference is None:
-        return torch.zeros((0, sum(vertex_stalk_dims)), dtype=torch.get_default_dtype())
+        raise TypeError("Every edge must provide both tail and head restriction tensors.")
     if (
         not isinstance(reference, torch.Tensor)
         or reference.ndim != 2
