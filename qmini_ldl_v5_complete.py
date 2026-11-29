@@ -490,10 +490,15 @@ class TrainableScratchpadALU(nn.Module):
     def policy_logits(self, h, valid):
         op = self.op(h).float()
         available = valid.bool()
+        # Broadcast [B,S] register masks across any sequence dimensions in h.
+        while available.ndim < h.ndim:
+            available = available.unsqueeze(1)
         # Permit a deterministic invalid fallback only when no register is initialized;
         # execute_exact will reject it, so an empty notebook cannot perform arithmetic.
         none = ~available.any(dim=-1, keepdim=True)
-        available = available | (none & F.one_hot(torch.zeros_like(none.squeeze(-1), dtype=torch.long), self.n_slots).bool())
+        fallback_ids = torch.zeros(available.shape[:-1], device=available.device, dtype=torch.long)
+        fallback = F.one_hot(fallback_ids, self.n_slots).bool()
+        available = available | (none & fallback)
         mask = ~available
         return op, self.src1(h).float().masked_fill(mask, -1e9), self.src2(h).float().masked_fill(mask, -1e9), self.dst(h).float()
 
