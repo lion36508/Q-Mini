@@ -1121,7 +1121,35 @@ def train_model(
             if len(saved_cuda_rng) == torch.cuda.device_count():
                 torch.cuda.set_rng_state_all([item.cpu() for item in saved_cuda_rng])
         if "scaler" in state:
-            scaler.load_state_dict(state["scaler"])
+            saved_scaler_state = state["scaler"]
+            saved_policy = (
+                state.get("resume_contract", {}).get("numerical_policy")
+                if isinstance(state.get("resume_contract"), dict) else None
+            )
+            saved_scaler_enabled = (
+                bool(saved_policy.get("grad_scaler_enabled"))
+                if isinstance(saved_policy, dict)
+                else bool(saved_scaler_state)
+            )
+            if use_fp16 and saved_scaler_enabled:
+                scaler.load_state_dict(saved_scaler_state)
+            elif use_fp16 and not saved_scaler_enabled:
+                if not allow_numerical_policy_migration:
+                    raise ValueError(
+                        "Resume checkpoint has no FP16 GradScaler state for the active "
+                        "FP16 policy; explicit numerical-policy migration is required."
+                    )
+                # Start a fresh dynamic scale under the explicitly migrated FP16
+                # policy. The migration is already recorded in the resume contract.
+            elif not use_fp16 and saved_scaler_enabled:
+                if not allow_numerical_policy_migration:
+                    raise ValueError(
+                        "Resume checkpoint contains FP16 GradScaler state but the active "
+                        "policy is unscaled; explicit numerical-policy migration is required."
+                    )
+                # A disabled scaler has no state to restore; discard the old scale.
+            elif use_fp16:
+                scaler.load_state_dict(saved_scaler_state)
 
         if start_step > steps:
             raise ValueError(
