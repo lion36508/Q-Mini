@@ -195,6 +195,8 @@ class SilentThinkingEngine(nn.Module):
             return None
         if isinstance(memory, (list, tuple)):
             states = memory_states if isinstance(memory_states, (list, tuple)) else [memory_states]
+            if len(states) != len(memory):
+                raise ValueError("memory and memory_states must have identical lengths.")
             outputs = []
             for module, state in zip(memory, states):
                 if state is not None:
@@ -248,6 +250,10 @@ class SilentThinkingEngine(nn.Module):
     ) -> dict[str, torch.Tensor | list[torch.Tensor] | int]:
         if anchor.ndim != 3 or anchor.shape[-1] != self.d_model:
             raise ValueError("anchor must have shape [B,T,d_model].")
+        if anchor.shape[0] < 1 or anchor.shape[1] < 1:
+            raise ValueError("anchor batch and sequence dimensions must be non-empty.")
+        if alu_feedback is not None and alu_feedback.shape != anchor.shape:
+            raise ValueError("alu_feedback must match anchor shape [B,T,d_model].")
         steps = self.max_loops if n_loops is None else int(n_loops)
         if not 1 <= steps <= self.max_loops:
             raise ValueError("n_loops must be between 1 and max_loops.")
