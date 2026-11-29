@@ -717,3 +717,85 @@ def test_model_normalizes_external_alu_registers_to_model_device():
     )
     assert result["states"]["alu_registers"].device == ids.device
     assert float(result["states"]["alu_registers"][0, 3]) == 9.0
+
+
+
+def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp_path):
+    import random
+    import numpy as np
+    from qmini_ldl_v5_complete import (
+        AutoHealCircuitBreaker,
+        load_ldl_checkpoint,
+        save_ldl_checkpoint,
+    )
+
+    torch.manual_seed(107)
+    random.seed(107)
+    np.random.seed(107)
+    model = nn.Linear(4, 3)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+    (model(torch.ones(2, 4)).square().mean()).backward()
+    optimizer.step()
+    scheduler.step()
+    optimizer.zero_grad(set_to_none=True)
+    healer = AutoHealCircuitBreaker(model, optimizer, warmup=1, max_skips=2)
+    healer.check_and_heal(model, optimizer, 0.5, 1.0)
+
+    expected_model = {k: v.clone() for k, v in model.state_dict().items()}
+    expected_optimizer = optimizer.state_dict()
+    expected_lr = optimizer.param_groups[0]["lr"]
+    expected_scheduler = scheduler.state_dict()
+    path = tmp_path / "resume" / "checkpoint.pt"
+    saved = save_ldl_checkpoint(
+        path, model, optimizer, scheduler, healer,
+        step=1234, metadata={"run": "cpu-smoke", "epoch": 7},
+    )
+    assert saved["bytes"] > 0 and saved["step"] == 1234
+
+    expected_python = random.random()
+    expected_numpy = float(np.random.random())
+    expected_torch = torch.rand(4)
+
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(10.0)
+    (model(torch.full((2, 4), 2.0)).sum()).backward()
+    optimizer.step()
+    scheduler.step()
+
+    clone = nn.Linear(4, 3)
+    clone_optimizer = torch.optim.AdamW(clone.parameters(), lr=0.2)
+    clone_scheduler = torch.optim.lr_scheduler.StepLR(
+        clone_optimizer, step_size=1, gamma=0.1
+    )
+    clone_healer = AutoHealCircuitBreaker(clone, clone_optimizer)
+    restored = load_ldl_checkpoint(
+        path, clone, clone_optimizer, clone_scheduler, clone_healer
+    )
+    assert restored["step"] == 1234
+    assert restored["metadata"] == {"run": "cpu-smoke", "epoch": 7}
+    assert optimizer.param_groups[0]["lr"] == expected_lr
+    assert clone_optimizer.param_groups[0]["lr"] == expected_lr
+    assert clone_scheduler.state_dict() == expected_scheduler
+    assert clone_healer.steps == healer.steps
+    for key, value in expected_model.items():
+        assert torch.equal(clone.state_dict()[key], value)
+    assert all(len(clone_optimizer.state[p]) > 0 for p in clone.parameters())
+
+    assert random.random() == expected_python
+    assert float(np.random.random()) == expected_numpy
+    assert torch.equal(torch.rand(4), expected_torch)
+
+
+def test_checkpoint_loader_rejects_wrong_format(tmp_path):
+    path = tmp_path / "bad.pt"
+    torch.save({"format": "not-qmini", "version": 1, "step": 0, "model": {}}, path)
+    model = nn.Linear(2, 2)
+    try:
+        from qmini_ldl_v5_complete import load_ldl_checkpoint
+        load_ldl_checkpoint(path, model)
+    except ValueError as exc:
+        assert "format" in str(exc)
+    else:
+        raise AssertionError("Wrong checkpoint format was accepted")
