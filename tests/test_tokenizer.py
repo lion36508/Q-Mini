@@ -291,7 +291,7 @@ def test_tokenizer_aborts_if_source_changes_before_artifact_publication(
             output,
             vocab_size=300,
             min_frequency=1,
-            validation_fraction=0.25,
+            validation_fraction=0.02,
         )
     assert not output.exists()
     assert not output.with_name(output.name + ".qmini.json").exists()
