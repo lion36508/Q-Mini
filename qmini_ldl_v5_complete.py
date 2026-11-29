@@ -26,6 +26,12 @@ import torch.nn.functional as F
 SYM5 = (-1.5, -0.5, 0.0, 0.5, 1.5)
 
 
+def _positive_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
 def safe_norm(x: torch.Tensor, dim=-1, keepdim=True, eps: float = 1e-6):
     xf = x.float()
     return torch.sqrt(xf.square().sum(dim=dim, keepdim=keepdim) + eps * eps)
@@ -89,8 +95,9 @@ def apply_rot2d(x: torch.Tensor, theta: torch.Tensor):
 @torch.no_grad()
 def quantize_5sym_group64(weight: torch.Tensor, group_size: int = 64):
     """Zero-safe group quantization; returns dequantized weights, codes, scales."""
-    if weight.ndim != 2 or group_size < 1:
-        raise ValueError("weight must be a matrix and group_size must be positive.")
+    if weight.ndim != 2:
+        raise ValueError("weight must be a matrix.")
+    group_size = _positive_int(group_size, "group_size")
     out, width = weight.shape
     pad = (-width) % group_size
     w = F.pad(weight.detach().float(), (0, pad)) if pad else weight.detach().float()
@@ -407,8 +414,7 @@ class GroupLiquidLinear(nn.Linear):
     """Group-64 5-symbol fake-quantized linear with a straight-through estimator."""
     def __init__(self, in_features, out_features, bias=True, group_size=64):
         super().__init__(in_features, out_features, bias=bias)
-        if group_size < 1:
-            raise ValueError("group_size must be positive.")
+        group_size = _positive_int(group_size, "group_size")
         self.group_size = group_size
         self.weight._is_5sym = True
         self.weight._group_size = int(group_size)
@@ -555,10 +561,15 @@ class ZAME6Memory(nn.Module):
     """Event-frozen multi-bank delta memory with token-causal episodic writes."""
     def __init__(self, d_model: int, n_banks=4, top_banks=2, n_slots=64, chunk_size=16):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
+        n_banks = _positive_int(n_banks, "n_banks")
+        top_banks = _positive_int(top_banks, "top_banks")
+        n_slots = _positive_int(n_slots, "n_slots")
+        chunk_size = _positive_int(chunk_size, "chunk_size")
         if d_model % 2:
             raise ValueError("d_model must be even for pairwise Givens rotations.")
-        if not 1 <= top_banks <= n_banks or n_slots < 1:
-            raise ValueError("Invalid bank or episodic-slot configuration.")
+        if top_banks > n_banks:
+            raise ValueError("top_banks cannot exceed n_banks.")
         self.d = d_model
         self.n_banks = n_banks
         self.top_banks = top_banks
@@ -674,9 +685,12 @@ class CausalSinkhornRouter(nn.Module):
         rho=0.95, sinkhorn_iters=3, bias_lr=0.01,
     ):
         super().__init__()
+        n_experts = _positive_int(n_experts, "n_experts")
+        top_k = _positive_int(top_k, "top_k")
+        sinkhorn_iters = _positive_int(sinkhorn_iters, "sinkhorn_iters")
         if not 1 <= top_k <= n_experts:
             raise ValueError("top_k must be in [1, n_experts].")
-        if tau <= 0 or not 0.0 <= rho < 1.0 or sinkhorn_iters < 1 or bias_lr < 0:
+        if tau <= 0 or not 0.0 <= rho < 1.0 or bias_lr < 0:
             raise ValueError("Invalid Sinkhorn temperature, EMA, iterations or bias LR.")
         self.n_experts, self.top_k, self.tau = n_experts, top_k, tau
         self.rho, self.sinkhorn_iters, self.bias_lr = rho, sinkhorn_iters, bias_lr
@@ -754,7 +768,8 @@ class ManifoldHyperConnection(nn.Module):
     """Finite-iteration Birkhoff residual mixer; balancing is approximate."""
     def __init__(self, d_model, streams=4, iterations=8):
         super().__init__()
-        self.streams, self.iterations = streams, iterations
+        self.streams = _positive_int(streams, "streams")
+        self.iterations = _positive_int(iterations, "iterations")
         self.map = nn.Linear(d_model, streams * streams)
         self.pre = nn.Linear(d_model, streams)
         self.post = nn.Linear(d_model, streams)
@@ -782,8 +797,8 @@ class CellularSheafConsistency(nn.Module):
     """Energy-decreasing graph consistency update over parallel stream views."""
     def __init__(self, d_model: int, d_edge: int = 32, n_steps: int = 2):
         super().__init__()
-        if d_edge < 1 or n_steps < 1:
-            raise ValueError("d_edge and n_steps must be positive.")
+        d_edge = _positive_int(d_edge, "d_edge")
+        n_steps = _positive_int(n_steps, "n_steps")
         self.n_steps = n_steps
         self.map = nn.Parameter(torch.randn(d_edge, d_model) / math.sqrt(d_model))
 
@@ -872,7 +887,7 @@ class TrainableScratchpadALU(nn.Module):
     OPS = ("ADD", "SUB", "MUL", "DIV", "MOD", "POW", "SQRT", "EQ", "LT", "GT")
     def __init__(self, d_model, n_slots=32):
         super().__init__()
-        self.n_slots = n_slots
+        self.n_slots = _positive_int(n_slots, "n_slots")
         self.op = nn.Linear(d_model, len(self.OPS))
         self.src1 = nn.Linear(d_model, n_slots)
         self.src2 = nn.Linear(d_model, n_slots)
@@ -1158,10 +1173,13 @@ class QMiniLDLv5(nn.Module):
     def __init__(self, vocab_size=256, d_model=128, d_hidden=256, n_banks=4,
                  top_banks=2, n_slots=64, max_loops=4, chunk_size=16):
         super().__init__()
-        if vocab_size < 2 or d_model < 2 or d_model % 2 or d_hidden < 1:
-            raise ValueError("vocab_size >= 2, d_model >= 2 even, and d_hidden >= 1 are required.")
-        if max_loops < 1 or chunk_size < 1:
-            raise ValueError("max_loops and chunk_size must be positive.")
+        vocab_size = _positive_int(vocab_size, "vocab_size")
+        d_model = _positive_int(d_model, "d_model")
+        d_hidden = _positive_int(d_hidden, "d_hidden")
+        max_loops = _positive_int(max_loops, "max_loops")
+        chunk_size = _positive_int(chunk_size, "chunk_size")
+        if vocab_size < 2 or d_model < 2 or d_model % 2:
+            raise ValueError("vocab_size >= 2 and d_model >= 2 even are required.")
         self.vocab_size, self.d_model, self.max_loops = vocab_size, d_model, max_loops
         self.embedding = nn.Embedding(vocab_size, d_model)
         self.embedding.weight._is_embedding = True
