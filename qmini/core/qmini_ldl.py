@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 import torch
 from torch import nn
@@ -24,6 +24,19 @@ from .hyper_connect import (
 )
 from .silent_loop import SilentThinkingEngine
 from .sparse_ffn import SinkhornSharedRoutedMoE
+
+
+@runtime_checkable
+class MemoryBlockProtocol(Protocol):
+    """Structural contract required by an interchangeable recurrent memory."""
+
+    def forward(
+        self, x: torch.Tensor, alpha: object = 1.0, state: Any = None
+    ) -> tuple[torch.Tensor, Any]: ...
+
+    def requery_frozen(
+        self, query_hidden: torch.Tensor, state: Any, alpha: object = 1.0
+    ) -> torch.Tensor: ...
 
 
 @dataclass
@@ -413,11 +426,17 @@ class QMiniLDL(nn.Module):
             mtp_hidden = mtp_hidden + F.silu(apply_linear(layer, mtp_hidden, alpha))
         mtp_logits = self._logits(self.final_norm(mtp_hidden))
         mtp_targets = targets[:, 2:]
-        return F.cross_entropy(
+        flat_targets = mtp_targets.reshape(-1)
+        valid = flat_targets.ne(-100)
+        if not bool(valid.any()):
+            return mtp_logits.new_zeros((), dtype=torch.float32)
+        per_token = F.cross_entropy(
             mtp_logits.reshape(-1, self.config.vocab_size),
-            mtp_targets.reshape(-1),
+            flat_targets,
             ignore_index=-100,
+            reduction="none",
         )
+        return per_token[valid].mean()
 
     def forward(
         self,
