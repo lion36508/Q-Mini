@@ -29,7 +29,7 @@ def test_extracts_shop_count_and_unit_price_into_exact_registers():
     result = ExactALU().execute(ALUOperation.MUL, bound.get("R0"), bound.get("R1"))
     assert result.exact is True
     assert result.value == 7165155012
-    assert result.formatted == "7164223212"
+    assert result.formatted == "7165155012"
 
 
 def test_extracts_negative_decimal_and_scientific_notation_exactly():
