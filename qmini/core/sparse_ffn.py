@@ -124,9 +124,27 @@ class SinkhornSharedRoutedMoE(nn.Module):
         # Row-normalize for valid per-token gates after the finite transport solve.
         return matrix / matrix.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
+    @torch.no_grad()
+    def update_load_bias(self, expert_load: torch.Tensor) -> None:
+        """Update future routing bias from normalized assignment fractions."""
+        if self.n_routed == 0:
+            return
+        if expert_load.shape != (self.n_routed,):
+            raise ValueError("expert_load must have shape [n_routed].")
+        load = expert_load.detach().to(
+            device=self.expert_bias.device, dtype=torch.float32
+        )
+        if not bool(torch.isfinite(load).all()) or bool((load < 0).any()):
+            raise ValueError("expert_load must contain finite non-negative values.")
+        if not torch.isclose(load.sum(), load.new_tensor(1.0), atol=1e-4, rtol=1e-4):
+            raise ValueError("expert_load must sum to 1.0.")
+        target = 1.0 / float(self.n_routed)
+        self.expert_bias.add_(self.bias_lr * torch.sign(target - load))
+        self.expert_bias.clamp_(-self.bias_max, self.bias_max)
+
     def forward(self, x: torch.Tensor, alpha: object = 1.0) -> torch.Tensor:
-        if x.ndim < 2 or x.shape[-1] != self.d_model:
-            raise ValueError("MoE input must end in d_model.")
+        if x.ndim not in (2, 3) or x.shape[-1] != self.d_model:
+            raise ValueError("MoE input must have shape [N,D] or [B,T,D].")
         shared_output = self.shared(x, alpha)
         self.last_sparsity = self.shared.last_sparsity
         if self.n_routed == 0:
@@ -139,7 +157,11 @@ class SinkhornSharedRoutedMoE(nn.Module):
             self.router_norm(flat),  # type: ignore[arg-type]
             alpha,
         ).float()
-        transport = self._sinkhorn(logits, self.tau_s)
+        # Token-local routing is required for causal language modeling.
+        # A sequence-global Sinkhorn solve couples each token to future tokens
+        # through the column constraints, even when the FFN itself is causal.
+        # Load feedback is applied only after this forward to affect later calls.
+        transport = torch.softmax(logits / self.tau_s, dim=-1)
         selection_scores = transport + self.expert_bias.to(transport.device).unsqueeze(0)
         selected = torch.topk(selection_scores, self.top_k, dim=-1).indices
         selected_weights = transport.gather(1, selected)
@@ -167,9 +189,5 @@ class SinkhornSharedRoutedMoE(nn.Module):
         load = assignment_counts / max(1, n_tokens * self.top_k)
         self.last_expert_load = load.detach()
         if self.training and self.bias_lr > 0:
-            target = float(self.top_k) / float(self.n_routed)
-            with torch.no_grad():
-                direction = torch.sign(target - load)
-                self.expert_bias.add_(self.bias_lr * direction)
-                self.expert_bias.clamp_(-self.bias_max, self.bias_max)
+            self.update_load_bias(load)
         return shared_output + routed_output.reshape_as(x)
