@@ -855,3 +855,41 @@ def test_train_stream_honors_only_caller_selected_step_limit():
     )
     assert result["step"] == 42
     assert result["processed_batches"] == 2
+
+
+
+def test_train_stream_carries_detached_recurrent_states_and_checkpoints_them(tmp_path):
+    from qmini_ldl_v5_complete import (
+        QMiniLDLv5,
+        load_ldl_checkpoint,
+        train_stream,
+    )
+
+    torch.manual_seed(113)
+    model = QMiniLDLv5(
+        vocab_size=28, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    chunks = []
+    for _ in range(2):
+        ids = torch.randint(0, 28, (1, 4))
+        labels = torch.randint(0, 28, (1, 4))
+        eos = torch.zeros_like(ids, dtype=torch.bool)
+        chunks.append({"input_ids": ids, "targets": labels, "eos_mask": eos})
+    checkpoint = tmp_path / "stateful" / "training.pt"
+    result = train_stream(
+        model, optimizer, chunks, max_steps=None, carry_states=True,
+        checkpoint_path=checkpoint, checkpoint_every=1,
+    )
+    assert result["step"] == 2
+    assert set(result["final_states"]) >= {"memory", "induction", "router_loads"}
+    assert all(not tensor.requires_grad for tensor in result["final_states"]["memory"].values())
+    clone = QMiniLDLv5(
+        vocab_size=28, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    clone_optimizer = torch.optim.AdamW(clone.parameters(), lr=0.1)
+    restored = load_ldl_checkpoint(checkpoint, clone, clone_optimizer)
+    assert set(restored["stream_states"]) >= {"memory", "induction", "router_loads"}
+    assert restored["stream_states"]["memory"]["banks"].device == next(clone.parameters()).device
