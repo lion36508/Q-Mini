@@ -267,7 +267,7 @@ def test_tokenizer_aborts_if_source_changes_before_artifact_publication(
     corpus = tmp_path / "publish-guard.txt"
     corpus.write_text(
         "A first independent training document with enough words for tokenizer fitting."
-        "\\n\\n"
+        "\n\n"
         "A second document contains other independent words for tokenizer fitting.",
         encoding="utf-8",
     )
@@ -278,7 +278,7 @@ def test_tokenizer_aborts_if_source_changes_before_artifact_publication(
         result = original_dump(payload, handle, *args, **kwargs)
         corpus.write_text(
             "The source changed after BPE fitting but before tokenizer publication."
-            "\\n\\n"
+            "\n\n"
             "A second changed source document with a different vocabulary.",
             encoding="utf-8",
         )
