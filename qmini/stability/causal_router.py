@@ -151,10 +151,17 @@ class CausalSinkhornRouter(nn.Module):
             raise ValueError("expert_load has an incompatible shape.")
         if self.gamma_b <= 0:
             return
-        target_load = float(self.top_k) / float(self.n_experts)
         load = expert_load.detach().to(
             device=self.expert_bias.device, dtype=torch.float32
         )
+        if not bool(torch.isfinite(load).all()) or bool((load < 0).any()):
+            raise ValueError("expert_load must contain finite non-negative fractions.")
+        if not torch.isclose(load.sum(), load.new_tensor(1.0), atol=1e-4, rtol=1e-4):
+            raise ValueError("expert_load fractions must sum to 1.0.")
+        # expert_load is normalized by (tokens * top_k), so its entries
+        # sum to one. The uniform per-expert target is therefore 1/E,
+        # not top_k/E.
+        target_load = 1.0 / float(self.n_experts)
         self.expert_bias.add_(self.gamma_b * torch.sign(target_load - load))
         self.expert_bias.clamp_(-self.bias_max, self.bias_max)
 
