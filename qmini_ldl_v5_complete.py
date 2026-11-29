@@ -1814,6 +1814,44 @@ class FisherSleepConsolidator:
         parameter.copy_(updated.to(parameter.dtype))
         return int(commit.sum().item())
 
+    @torch.no_grad()
+    def sleep_consolidate(
+        self, model, new_gradients, lr_sleep=1e-2, lambda_f=1e-3, generator=None
+    ):
+        """Run a sleep pass over every 5-symbol linear weight with supplied task gradients.
+
+        new_gradients is a mapping from named parameter paths to gradient tensors
+        from the new task. Non-quantized parameters are intentionally left alone.
+        """
+        if not isinstance(new_gradients, Mapping):
+            raise TypeError("new_gradients must map parameter names to tensors.")
+        named_modules = dict(model.named_modules())
+        committed = 0
+        visited = 0
+        for module_name, module in named_modules.items():
+            if not isinstance(module, GroupLiquidLinear):
+                continue
+            parameter_name = f"{module_name}.weight" if module_name else "weight"
+            gradient = new_gradients.get(parameter_name)
+            if gradient is None:
+                continue
+            parameter = module.weight
+            if id(parameter) not in self.fisher:
+                raise ValueError(f"Fisher state is missing for {parameter_name}.")
+            group_size = int(module.group_size)
+            _, _, scale_groups = quantize_5sym_group64(
+                parameter, group_size=group_size
+            )
+            scale_elements = scale_groups.expand(
+                -1, -1, group_size
+            ).reshape(parameter.shape[0], -1)[:, :parameter.shape[1]]
+            committed += self.sleep_step(
+                parameter, gradient, scale_elements,
+                lr_sleep=lr_sleep, lambda_f=lambda_f, generator=generator,
+            )
+            visited += 1
+        return {"visited_matrices": visited, "committed_elements": committed}
+
 
 class FastTwoPassPCGradShield:
     """Two autograd passes: main CE plus projected, norm-capped auxiliary sum."""
