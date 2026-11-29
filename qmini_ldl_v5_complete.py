@@ -1679,6 +1679,126 @@ class LosslessMTPSpeculativeDecoder:
         return [int(tok1.item()), token2], verify["states"], accepted
 
 
+
+def make_mqar_overwrite_batch(
+    batch_size: int = 8,
+    n_pairs: int = 6,
+    vocab_size: int = 128,
+    device: str | torch.device = "cpu",
+    generator: Optional[torch.Generator] = None,
+):
+    """Build a dynamic key/value overwrite recall batch.
+
+    The final input token is the queried key; only its next-token target is
+    supervised, and that target is always the most recently written value.
+    """
+    if batch_size < 1 or n_pairs < 1 or vocab_size <= n_pairs + 3:
+        raise ValueError("Need positive batch/pair counts and enough vocabulary.")
+    keys = torch.arange(2, 2 + n_pairs, device=device, dtype=torch.long)
+    value_min = 2 + n_pairs
+    old_values = torch.randint(
+        value_min, vocab_size, (batch_size, n_pairs), device=device, generator=generator
+    )
+    new_values = torch.randint(
+        value_min, vocab_size, (batch_size, n_pairs), device=device, generator=generator
+    )
+    query_index = torch.randint(0, n_pairs, (batch_size,), device=device, generator=generator)
+    sequences, targets = [], []
+    for row in range(batch_size):
+        seq = []
+        for j in range(n_pairs):
+            seq.extend((int(keys[j]), int(old_values[row, j])))
+        for j in range(n_pairs):
+            seq.extend((int(keys[j]), int(new_values[row, j])))
+        chosen = int(query_index[row])
+        seq.extend((1, int(keys[chosen])))  # 1 is reserved for QUERY.
+        x = torch.tensor(seq, device=device, dtype=torch.long)
+        y = torch.full_like(x, -100)
+        y[-1] = new_values[row, chosen]
+        sequences.append(x)
+        targets.append(y)
+    return torch.stack(sequences), torch.stack(targets)
+
+
+def make_parity_batch(
+    batch_size: int = 8,
+    sequence_length: int = 32,
+    vocab_size: int = 16,
+    device: str | torch.device = "cpu",
+    generator: Optional[torch.Generator] = None,
+):
+    """Build a binary sequence-parity task with one supervised final position."""
+    if batch_size < 1 or sequence_length < 1 or vocab_size < 6:
+        raise ValueError("Need positive batch/length and vocab_size >= 6.")
+    bits = torch.randint(
+        0, 2, (batch_size, sequence_length), device=device, generator=generator
+    )
+    input_ids = bits + 2  # Reserve 0/1 for other control tokens.
+    parity = bits.sum(dim=-1).remainder(2)
+    targets = torch.full_like(input_ids, -100)
+    targets[:, -1] = parity + 4
+    return input_ids, targets
+
+
+@torch.no_grad()
+def evaluate_masked_accuracy(
+    model: QMiniLDLv5,
+    batches,
+    n_loops: Optional[int] = None,
+):
+    """Token accuracy over non-padding targets; restores the prior train/eval mode."""
+    was_training = model.training
+    model.eval()
+    correct = 0
+    total = 0
+    try:
+        for input_ids, targets in batches:
+            output = model(input_ids, n_loops=n_loops)
+            valid = targets.ne(-100)
+            if bool(valid.any()):
+                prediction = output["logits"].argmax(dim=-1)
+                correct += int((prediction.eq(targets) & valid).sum().item())
+                total += int(valid.sum().item())
+    finally:
+        model.train(was_training)
+    return {
+        "correct": correct,
+        "total": total,
+        "accuracy": float(correct / total) if total else 0.0,
+    }
+
+
+def run_memory_task_benchmarks(
+    model: QMiniLDLv5,
+    batch_size: int = 8,
+    n_pairs: int = 4,
+    sequence_length: int = 32,
+    seed: int = 2026,
+):
+    """Evaluate current weights on synthetic MQAR-overwrite and parity batches."""
+    device = next(model.parameters()).device
+    generator = torch.Generator(device=device)
+    generator.manual_seed(seed)
+    mqar = make_mqar_overwrite_batch(
+        batch_size=batch_size,
+        n_pairs=n_pairs,
+        vocab_size=model.vocab_size,
+        device=device,
+        generator=generator,
+    )
+    parity = make_parity_batch(
+        batch_size=batch_size,
+        sequence_length=sequence_length,
+        vocab_size=model.vocab_size,
+        device=device,
+        generator=generator,
+    )
+    return {
+        "mqar_overwrite": evaluate_masked_accuracy(model, [mqar]),
+        "parity": evaluate_masked_accuracy(model, [parity]),
+    }
+
+
 def run_self_tests():
     torch.manual_seed(42)
     np.random.seed(42)
