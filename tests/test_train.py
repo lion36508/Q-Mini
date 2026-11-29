@@ -7,7 +7,7 @@ import torch
 from qmini.export import verify_packed_export
 from qmini.train import (
     SupervisedWindowIndex, _evaluate, _masked_cross_entropy,
-    _masked_cross_entropy_sum, _sample_batch, train_model,
+    _masked_cross_entropy_sum, _restore_grad_scaler_state, _sample_batch, train_model,
 )
 from qmini.data import prepare_token_streams
 from qmini.tokenizer import train_tokenizer
@@ -860,3 +860,67 @@ def test_resume_fails_closed_on_numerical_policy_change_and_records_opt_in_migra
     manifest = json.loads((run / "run.json").read_text(encoding="utf-8"))
     assert manifest["numerical_policy"] == saved_policy
     assert manifest["numerical_policy_migrations"] == history
+
+
+def test_grad_scaler_resume_restores_or_resets_only_under_explicit_policy():
+    class FakeScaler:
+        def __init__(self):
+            self.loaded = []
+
+        def load_state_dict(self, state):
+            self.loaded.append(dict(state))
+
+    enabled_state = {"scale": 65536.0, "growth_factor": 2.0}
+    scaler = FakeScaler()
+    action = _restore_grad_scaler_state(
+        scaler,
+        current_enabled=True,
+        saved_state=enabled_state,
+        saved_enabled=True,
+        allow_policy_migration=False,
+    )
+    assert action == "restored"
+    assert scaler.loaded == [enabled_state]
+
+    # CPU/FP32 -> CUDA/FP16: retain the new scaler's initial state rather than
+    # trying to load the empty state dict emitted by a disabled source scaler.
+    scaler = FakeScaler()
+    action = _restore_grad_scaler_state(
+        scaler,
+        current_enabled=True,
+        saved_state={},
+        saved_enabled=False,
+        allow_policy_migration=True,
+    )
+    assert action == "initialized"
+    assert scaler.loaded == []
+
+    # CUDA/FP16 -> CPU/FP32 or CUDA/BF16: discard the old dynamic scale.
+    scaler = FakeScaler()
+    action = _restore_grad_scaler_state(
+        scaler,
+        current_enabled=False,
+        saved_state=enabled_state,
+        saved_enabled=True,
+        allow_policy_migration=True,
+    )
+    assert action == "discarded"
+    assert scaler.loaded == []
+
+    with pytest.raises(ValueError, match="explicit numerical-policy migration"):
+        _restore_grad_scaler_state(
+            FakeScaler(),
+            current_enabled=True,
+            saved_state={},
+            saved_enabled=False,
+            allow_policy_migration=False,
+        )
+
+    with pytest.raises(ValueError, match="disagrees with its saved numerical policy"):
+        _restore_grad_scaler_state(
+            FakeScaler(),
+            current_enabled=False,
+            saved_state=enabled_state,
+            saved_enabled=False,
+            allow_policy_migration=True,
+        )
