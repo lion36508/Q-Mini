@@ -1523,6 +1523,8 @@ def train_one_batch(
         if consolidator is not None:
             consolidator.accumulate_fisher(model)
         optimizer.step()
+        if healer is not None:
+            healer.commit_healthy_state(model, optimizer)
     optimizer.zero_grad(set_to_none=True)
     metrics = {
         "loss": float(output["loss"].detach()),
@@ -1955,7 +1957,13 @@ class AutoHealCircuitBreaker:
         self.snapshot_model = _cpu_tree(state["snapshot_model"])
         self.snapshot_optimizer = _cpu_tree(state["snapshot_optimizer"])
 
+    def commit_healthy_state(self, model, optimizer):
+        """Commit the post-optimizer state as the latest rollback target."""
+        self.snapshot_model = _cpu_tree(model.state_dict())
+        self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
+
     def check_and_heal(self, model, optimizer, loss_val, grad_norm):
+        """Check a pending update; call commit_healthy_state after an accepted optimizer step."""
         bad = not math.isfinite(loss_val) or not math.isfinite(grad_norm)
         if not bad and self.steps >= self.warmup:
             bad = (loss_val - self.mu) / math.sqrt(self.var + 1e-6) > self.z_thresh
@@ -1976,10 +1984,7 @@ class AutoHealCircuitBreaker:
             self.mu = 0.98 * self.mu + 0.02 * loss_val
             self.var = 0.98 * self.var + 0.02 * d * d
         self.steps += 1
-        # Snapshot the pre-update model and matching optimizer state every
-        # accepted check; callers check before optimizer.step().
-        self.snapshot_model = _cpu_tree(model.state_dict())
-        self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
+        # The trainer commits the snapshot only AFTER optimizer.step succeeds.
         return True
 
 
