@@ -364,3 +364,31 @@ def test_safety_projection_rejects_zero_dimensional_action_space():
             torch.empty((1, 0), dtype=torch.float64),
             torch.tensor([0.0], dtype=torch.float64),
         )
+
+
+def test_single_halfspace_projection_rejects_empty_action_space():
+    with pytest.raises(TypeError, match="non-empty"):
+        project_onto_affine_halfspace(
+            torch.empty(0, dtype=torch.float64),
+            torch.empty(0, dtype=torch.float64),
+            1.0,
+        )
+
+
+def test_single_halfspace_projection_rejects_nonfinite_normal():
+    with pytest.raises(ValueError, match="normal must be finite"):
+        project_onto_affine_halfspace(
+            torch.zeros(2, dtype=torch.float64),
+            torch.tensor([float("nan"), 1.0], dtype=torch.float64),
+            1.0,
+        )
+
+
+def test_single_halfspace_projection_rejects_invalid_epsilon():
+    with pytest.raises(ValueError, match="eps must be finite"):
+        project_onto_affine_halfspace(
+            torch.zeros(1, dtype=torch.float64),
+            torch.ones(1, dtype=torch.float64),
+            1.0,
+            eps=float("inf"),
+        )
