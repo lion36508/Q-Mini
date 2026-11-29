@@ -1792,3 +1792,77 @@ def test_full_ldl_model_qma6_export_import_matches_quantized_module_manifest(tmp
     with torch.no_grad():
         output = clone(torch.randint(0, 24, (1, 4)))
     assert torch.isfinite(output["logits"]).all()
+
+
+def test_qma6_quantizer_uses_codec_representable_scales_and_roundtrips_extreme_groups(tmp_path):
+    from qmini_ldl_v5_complete import (
+        GroupLiquidLinear,
+        load_qma_v2,
+        quantize_5sym_group64,
+        save_qma_v2,
+    )
+
+    layer = GroupLiquidLinear(128, 2, bias=False, group_size=64)
+    crafted = torch.empty_like(layer.weight)
+    crafted[0] = torch.linspace(-1000.0, 1000.0, 128)
+    crafted[1] = torch.linspace(-1e-6, 1e-6, 128)
+    with torch.no_grad():
+        layer.weight.copy_(crafted)
+
+    expected, _codes, scales = quantize_5sym_group64(layer.weight, group_size=64)
+    assert torch.isfinite(scales).all()
+    assert float(scales.min()) >= 2.0 ** -12
+    assert float(scales.max()) <= 14.0
+
+    archive = tmp_path / "scale-roundtrip.qma"
+    save_qma_v2(archive, layer)
+    _header, state, _tokenizer = load_qma_v2(archive)
+    assert torch.equal(state["weight"], expected.float())
+
+
+def test_qma6_loader_rejects_declared_zlib_expansion_mismatch(tmp_path):
+    import json
+    import struct
+    import zlib
+    from qmini_ldl_v5_complete import GroupLiquidLinear, save_qma_v2, load_qma_v2
+
+    layer = GroupLiquidLinear(64, 8, bias=False)
+    archive = tmp_path / "bounded-decompression.qma"
+    save_qma_v2(archive, layer)
+    raw = archive.read_bytes()
+    header_len = struct.unpack("<I", raw[4:8])[0]
+    header_start = 8
+    header_end = header_start + header_len
+    header = json.loads(raw[header_start:header_end].decode("utf-8"))
+    header["body_byte_len"] = 1
+    header_bytes = json.dumps(
+        header, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    crc_bytes = raw[header_end:header_end + 4]
+    payload = raw[header_end + 4:]
+    archive.write_bytes(
+        b"QMA6" + struct.pack("<I", len(header_bytes))
+        + header_bytes + crc_bytes + payload
+    )
+    try:
+        load_qma_v2(archive)
+    except ValueError as exc:
+        assert "declared body length" in str(exc) or "exceeds its declared body length" in str(exc)
+    else:
+        raise AssertionError("QMA6 loader accepted a compressed body larger than declared.")
+
+
+def test_qma6_loader_rejects_oversized_header_before_json_parse(tmp_path):
+    import struct
+    from qmini_ldl_v5_complete import MAX_QMA_HEADER_BYTES, load_qma_v2
+
+    archive = tmp_path / "oversized-header.qma"
+    archive.write_bytes(
+        b"QMA6" + struct.pack("<I", MAX_QMA_HEADER_BYTES + 1) + b"\\x00" * 4
+    )
+    try:
+        load_qma_v2(archive)
+    except ValueError as exc:
+        assert "header length" in str(exc)
+    else:
+        raise AssertionError("QMA6 loader accepted an oversized header.")
