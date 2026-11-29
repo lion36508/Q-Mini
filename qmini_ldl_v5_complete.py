@@ -703,20 +703,21 @@ class CausalSinkhornRouter(nn.Module):
         selected = q.gather(-1, indices)
         weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
-        if self.training and steps:
-            with torch.no_grad():
-                self.ema_load.copy_(running.clamp_min(0.0))
-                self.ema_load.div_(self.ema_load.sum().clamp_min(1e-8))
+        # Do not mutate module-level load from this per-loop call. A full model
+        # forward may invoke the router several times over the same sequence;
+        # committing here would let later thought-loops observe future-token
+        # aggregates from earlier loops.
         return indices, weights.to(x.dtype)
 
     @torch.no_grad()
     def update_sequence_load(self, indices):
-        """Update hard-load bias once after the complete logical sequence."""
+        """Commit load statistics once after the complete logical chunk/sequence."""
         if indices.numel() == 0:
             return
         counts = torch.bincount(indices.reshape(-1), minlength=self.n_experts).float()
-        target = float(indices.numel()) / float(self.n_experts)
         observed = counts / counts.sum().clamp_min(1.0)
+        self.ema_load.mul_(self.rho).add_((1.0 - self.rho) * observed)
+        self.ema_load.div_(self.ema_load.sum().clamp_min(1e-8))
         self.expert_bias.add_(
             self.bias_lr * torch.sign((1.0 / self.n_experts) - observed)
         ).clamp_(-2.0, 2.0)
