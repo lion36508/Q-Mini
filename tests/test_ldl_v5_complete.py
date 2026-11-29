@@ -2022,3 +2022,44 @@ def test_train_batch_respects_custom_ignore_index_for_supervision_detection():
         model, optimizer, ids, labels, ignore_index=-1
     )
     assert skipped["updated"] is False
+
+
+def test_autoheal_rolls_back_nonfinite_post_optimizer_step_and_optimizer_state():
+    from qmini_ldl_v5_complete import AutoHealCircuitBreaker, QMiniLDLv5, train_one_batch
+
+    class CorruptingOptimizer(torch.optim.Optimizer):
+        def __init__(self, params, lr=0.02):
+            super().__init__(params, {"lr": lr})
+
+        @torch.no_grad()
+        def step(self):
+            parameter = self.param_groups[0]["params"][0]
+            parameter.fill_(float("inf"))
+            self.state[parameter]["corrupt_state"] = torch.tensor(float("inf"))
+
+    torch.manual_seed(1901)
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = CorruptingOptimizer(model.parameters(), lr=0.02)
+    healer = AutoHealCircuitBreaker(
+        model, optimizer, z_thresh=1e9, warmup=100, max_skips=2
+    )
+    before = {
+        name: value.detach().clone()
+        for name, value in model.state_dict().items()
+    }
+    ids = torch.randint(0, 20, (1, 5))
+    labels = torch.randint(0, 20, (1, 5))
+
+    result = train_one_batch(
+        model, optimizer, ids, labels,
+        healer=healer,
+    )
+    assert result["updated"] is False
+    assert result["post_step_finite"] is False
+    assert optimizer.param_groups[0]["lr"] == 0.01
+    assert len(optimizer.state) == 0
+    for name, value in model.state_dict().items():
+        assert torch.equal(value, before[name])
