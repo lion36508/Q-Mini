@@ -148,12 +148,15 @@ class SilentThinkingEngine(nn.Module):
         kappa_budget: float = 0.25,
         theta_chaos: float = 0.5,
         chaos_eta: float = 1e-3,
+        max_state_norm: float | None = None,
     ) -> None:
         super().__init__()
         if d_model < 1 or max_loops < 1 or tbptt_k < 1:
             raise ValueError("d_model, max_loops and tbptt_k must be positive.")
         if not 0.0 < halt_prior < 1.0 or kappa_budget < 0 or chaos_eta <= 0:
             raise ValueError("Invalid halting or sensitivity parameters.")
+        if max_state_norm is not None and max_state_norm <= 0:
+            raise ValueError("max_state_norm must be positive.")
         self.d_model = int(d_model)
         self.max_loops = int(max_loops)
         self.tbptt_k = int(tbptt_k)
@@ -161,6 +164,12 @@ class SilentThinkingEngine(nn.Module):
         self.kappa_budget = float(kappa_budget)
         self.theta_chaos = float(theta_chaos)
         self.chaos_eta = float(chaos_eta)
+        # A radial smooth bound prevents repeated residual/input injection from
+        # allowing latent magnitude to grow without limit across silent loops.
+        self.max_state_norm = (
+            float(max_state_norm) if max_state_norm is not None
+            else 4.0 * math.sqrt(float(d_model))
+        )
         self.alu_callback = alu_callback
         self.norm = make_norm(d_model, norm_cls)
         self.workspace = GlobalWorkspaceBridge(
@@ -214,6 +223,14 @@ class SilentThinkingEngine(nn.Module):
             apply_linear(self.tau_projection, tau_input, alpha).float()
         )
         next_state = (1.0 - tau).to(state.dtype) * state + tau.to(state.dtype) * candidate
+        # Smooth radial projection: ||s|| maps to M*tanh(||s||/M) < M.
+        # Unlike a hard clamp this remains differentiable at every finite norm.
+        state_norm = torch.linalg.vector_norm(next_state.float(), dim=-1, keepdim=True)
+        bounded_norm = self.max_state_norm * torch.tanh(
+            state_norm / self.max_state_norm
+        )
+        scale = bounded_norm / state_norm.clamp_min(1e-8)
+        next_state = next_state * scale.to(next_state.dtype)
         return next_state, weights
 
     def forward(
