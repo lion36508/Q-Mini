@@ -1570,8 +1570,20 @@ class QMiniLDLv5(nn.Module):
             input_ids.shape, device=input_ids.device, dtype=torch.float32
         )
         previous_router_loads = states.get("router_loads") if states is not None else None
-        if previous_router_loads is not None and not isinstance(previous_router_loads, (tuple, list)):
-            raise ValueError("router_loads state must be a per-loop list or tuple.")
+        if previous_router_loads is not None:
+            if not isinstance(previous_router_loads, (tuple, list)):
+                raise ValueError("router_loads state must be a per-loop list or tuple.")
+            if len(previous_router_loads) > self.max_loops:
+                raise ValueError("router_loads contains more entries than max_loops.")
+            for load_state in previous_router_loads:
+                if (
+                    not torch.is_tensor(load_state)
+                    or load_state.shape != (input_ids.shape[0], self.router.n_experts)
+                    or not torch.isfinite(load_state).all()
+                    or torch.any(load_state < 0)
+                    or torch.any(load_state.sum(dim=-1) <= 0)
+                ):
+                    raise ValueError("router_loads contains an invalid per-loop load tensor.")
         next_router_loads = []
         for loop_index in range(count):
             workspace_state, workspace_weights = self.workspace([s, anchor, mem + copy_out])
