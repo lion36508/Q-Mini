@@ -130,3 +130,39 @@ def test_healer_restores_optimizer_moments_and_reduces_learning_rate():
                 assert torch.equal(opt.state[p][key].cpu(), value.cpu())
             else:
                 assert opt.state[p][key] == value
+
+
+def test_muon_5sym_step_is_bounded_by_group_scale():
+    from qmini_ldl_v5_complete import GroupLiquidLinear, Muon5Sym, quantize_5sym_group64
+
+    layer = GroupLiquidLinear(64, 64, bias=False)
+    old = layer.weight.detach().clone()
+    _, _, scales = quantize_5sym_group64(old)
+    optimizer = Muon5Sym([layer.weight], lr=0.5, weight_decay=0.5, max_rel_step=0.05)
+    layer.weight.grad = torch.full_like(layer.weight, 100.0)
+    optimizer.step()
+    bound = scales.expand(-1, -1, 64).reshape_as(old) * 0.24
+    assert torch.isfinite(layer.weight).all()
+    assert torch.all((layer.weight.detach() - old).abs() <= bound + 1e-6)
+
+
+def test_fisher_sleep_protects_high_fisher_parameters():
+    from qmini_ldl_v5_complete import FisherSleepConsolidator
+
+    layer = nn.Linear(4, 4, bias=False)
+    with torch.no_grad():
+        layer.weight.zero_()
+    sleep = FisherSleepConsolidator(layer)
+    parameter = layer.weight
+    sleep.fisher[id(parameter)][:2].fill_(1000.0)
+    sleep.fisher[id(parameter)][2:].fill_(0.01)
+    before = parameter.detach().clone()
+    changed = sleep.sleep_step(
+        parameter,
+        torch.full_like(parameter, -0.05),
+        torch.full_like(parameter, 0.1),
+        lr_sleep=0.05,
+    )
+    assert changed > 0
+    assert torch.equal(parameter[:2], before[:2])
+    assert (parameter[2:] != before[2:]).any()
