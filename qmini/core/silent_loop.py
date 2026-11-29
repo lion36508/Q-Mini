@@ -344,7 +344,7 @@ class SilentThinkingEngine(nn.Module):
                 survival = survival * (1.0 - halt_lambda)
 
             if self.alu_callback is not None:
-                request_alu = last_controller[..., 1] >= last_controller.max(dim=-1).values
+                request_alu = last_controller.argmax(dim=-1).eq(1)
                 if bool(request_alu.any()):
                     feedback = self.alu_callback(state, last_controller)
                     if isinstance(feedback, torch.Tensor):
