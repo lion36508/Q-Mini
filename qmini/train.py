@@ -700,6 +700,7 @@ def _resume_contract(
     seed: int,
     initial_model_path: str | Path | None = None,
     dataset_manifest_path: str | Path | None = None,
+    numerical_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     train_file = Path(train_path).resolve()
     valid_file = Path(valid_path).resolve()
@@ -723,6 +724,8 @@ def _resume_contract(
         "learning_rate": float(learning_rate),
         "weight_decay": float(weight_decay),
         "seed": int(seed),
+        "numerical_policy": dict(numerical_policy) if numerical_policy is not None else None,
+        "numerical_policy_migrations": [],
         "initial_model": (
             _sha256_file(initial_model_path)
             if initial_model_path is not None else None
@@ -735,6 +738,44 @@ def _resume_contract(
     if dataset_manifest_path is not None:
         contract["dataset_manifest"] = _sha256_file(dataset_manifest_path)
     return contract
+
+
+
+def _restore_grad_scaler_state(
+    scaler: Any,
+    *,
+    current_enabled: bool,
+    saved_state: Any,
+    saved_enabled: bool,
+    allow_policy_migration: bool,
+) -> str:
+    """Restore or deliberately reset FP16 GradScaler state across a resume.
+
+    An enabled GradScaler has a non-empty state dict; a disabled scaler has an
+    empty one. A policy migration must never feed an empty CPU/BF16 state into
+    an enabled FP16 scaler, or silently carry an FP16 scale into an unscaled run.
+    """
+    if not isinstance(saved_state, dict):
+        raise ValueError("Checkpoint GradScaler state must be a dictionary.")
+    if bool(saved_state) != bool(saved_enabled):
+        raise ValueError(
+            "Checkpoint GradScaler state disagrees with its saved numerical policy."
+        )
+    if current_enabled == saved_enabled:
+        if current_enabled:
+            scaler.load_state_dict(saved_state)
+            return "restored"
+        return "disabled"
+    if not allow_policy_migration:
+        raise ValueError(
+            "GradScaler enabled state differs from the active numerical policy; "
+            "explicit numerical-policy migration is required."
+        )
+    if current_enabled:
+        # Keep the freshly constructed scaler's conservative initial scale.
+        return "initialized"
+    # The destination is unscaled (CPU/FP32 or CUDA/BF16); drop the old FP16 scale.
+    return "discarded"
 
 
 def _reconcile_metrics(path: Path, checkpoint_step: int) -> None:
@@ -793,6 +834,7 @@ def train_model(
     init_from_initial: str | Path | None = None,
     checkpoint_mirror_dir: str | Path | None = None,
     checkpoint_session_id: str | None = None,
+    allow_numerical_policy_migration: bool = False,
 ) -> Path:
     """Pretrain from scratch/step-zero Q2 brain, SFT from a trained model, or resume."""
     config.validate()
@@ -841,6 +883,7 @@ def train_model(
         ("resume", resume),
         ("extend_schedule", extend_schedule),
         ("allow_legacy_resume", allow_legacy_resume),
+        ("allow_numerical_policy_migration", allow_numerical_policy_migration),
     ):
         if not isinstance(value, bool):
             raise TypeError(f"{name} must be a boolean.")
@@ -918,14 +961,44 @@ def train_model(
     )
 
     actual_seed = config.seed if seed is None else seed
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    bf16_supported = (
+        bool(torch.cuda.is_bf16_supported())
+        if use_amp and hasattr(torch.cuda, "is_bf16_supported")
+        else False
+    )
+    use_bf16 = bool(use_amp and bf16_supported)
+    use_fp16 = bool(use_amp and not use_bf16)
+    numerical_policy = {
+        "device_type": device.type,
+        "device": str(device),
+        "device_name": torch.cuda.get_device_name(0) if use_amp else None,
+        "device_capability": (
+            list(torch.cuda.get_device_capability(0)) if use_amp else None
+        ),
+        "autocast_enabled": bool(use_amp),
+        "autocast_dtype": (
+            "bfloat16" if use_bf16 else "float16" if use_fp16 else "off"
+        ),
+        "grad_scaler_enabled": bool(use_fp16),
+        "torch_version": str(torch.__version__),
+        "cuda_runtime_version": torch.version.cuda if use_amp else None,
+        "cuda_matmul_allow_tf32": (
+            bool(torch.backends.cuda.matmul.allow_tf32) if use_amp else False
+        ),
+        "cudnn_allow_tf32": (
+            bool(torch.backends.cudnn.allow_tf32) if use_amp else False
+        ),
+    }
     contract = _resume_contract(
         train_bin, valid_bin, tokenizer_path, train_mask_bin, valid_mask_bin,
         batch_size, seq_len, grad_accum, learning_rate, weight_decay, actual_seed,
         initial_source_path,
         dataset_manifest_path=dataset_manifest_path,
+        numerical_policy=numerical_policy,
     )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     from .preflight import check_training_memory_budget
     memory_preflight = check_training_memory_budget(config, device)
     run_dir = Path(output_dir)
@@ -975,14 +1048,6 @@ def train_model(
             f"Initialized model weights from {initial_source_path}; "
             f"{stage} starts with a fresh optimizer."
         )
-    use_amp = device.type == "cuda"
-    bf16_supported = (
-        bool(torch.cuda.is_bf16_supported())
-        if use_amp and hasattr(torch.cuda, "is_bf16_supported")
-        else False
-    )
-    use_bf16 = bool(use_amp and bf16_supported)
-    use_fp16 = bool(use_amp and not use_bf16)
     try:
         scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
     except (AttributeError, TypeError):
@@ -1018,27 +1083,63 @@ def train_model(
                     "This checkpoint has no dataset/training fingerprint. "
                     "Use --allow-legacy-resume only after personally verifying its source data."
                 )
+            if not allow_numerical_policy_migration:
+                raise ValueError(
+                    "Legacy checkpoint has no saved numerical policy. "
+                    "Use --allow-numerical-policy-migration only after manually "
+                    "verifying the source device/precision or accepting a fresh scaler state."
+                )
             warnings.warn(
                 "Legacy checkpoint accepted without dataset and optimizer-contract verification.",
                 RuntimeWarning,
             )
+            contract["numerical_policy_migrations"] = [{
+                "step": int(state.get("step", 0)),
+                "from": None,
+                "to": numerical_policy,
+                "reason": "legacy checkpoint did not record a numerical policy",
+            }]
         elif not isinstance(saved_contract, dict):
             raise ValueError("Checkpoint resume contract is malformed; refusing an unsafe resume.")
         else:
             lineage_keys = {"initial_model", "initial_model_path"}
+            non_comparison_keys = lineage_keys | {"numerical_policy_migrations"}
             saved_core = {
                 key: value for key, value in saved_contract.items()
-                if key not in lineage_keys
+                if key not in non_comparison_keys
             }
             current_core = {
                 key: value for key, value in contract.items()
-                if key not in lineage_keys
+                if key not in non_comparison_keys
             }
+            saved_policy = saved_core.get("numerical_policy")
+            current_policy = current_core.get("numerical_policy")
+            if saved_policy != current_policy and not allow_numerical_policy_migration:
+                raise ValueError(
+                    "Resume numerical policy mismatch (device/autocast/scaler/runtime). "
+                    "The default is fail-closed. Pass "
+                    "--allow-numerical-policy-migration only when an intentional "
+                    "cross-device or precision transition is acceptable."
+                )
+            if saved_policy != current_policy:
+                saved_core.pop("numerical_policy", None)
+                current_core.pop("numerical_policy", None)
             if saved_core != current_core:
                 raise ValueError(
                     "Resume contract mismatch (dataset/tokenizer or optimizer settings). "
                     "Use a new run directory for changed data or settings."
                 )
+            saved_migrations = saved_contract.get("numerical_policy_migrations", [])
+            if not isinstance(saved_migrations, list):
+                raise ValueError("Checkpoint numerical-policy migration history is malformed.")
+            migrations = list(saved_migrations)
+            if saved_policy != current_policy:
+                migrations.append({
+                    "step": int(state.get("step", 0)),
+                    "from": saved_policy,
+                    "to": current_policy,
+                })
+            contract["numerical_policy_migrations"] = migrations
             # The initial model is loaded exactly once. On resume the caller must
             # not pass it again, but the checkpoint's original initialization
             # fingerprint must remain in every subsequent checkpoint and manifest.
@@ -1070,7 +1171,25 @@ def train_model(
             if len(saved_cuda_rng) == torch.cuda.device_count():
                 torch.cuda.set_rng_state_all([item.cpu() for item in saved_cuda_rng])
         if "scaler" in state:
-            scaler.load_state_dict(state["scaler"])
+            saved_scaler_state = state["scaler"]
+            saved_policy = (
+                state.get("resume_contract", {}).get("numerical_policy")
+                if isinstance(state.get("resume_contract"), dict) else None
+            )
+            saved_scaler_enabled = (
+                bool(saved_policy.get("grad_scaler_enabled"))
+                if isinstance(saved_policy, dict)
+                else bool(saved_scaler_state)
+            )
+            scaler_restore_action = _restore_grad_scaler_state(
+                scaler,
+                current_enabled=use_fp16,
+                saved_state=saved_scaler_state,
+                saved_enabled=saved_scaler_enabled,
+                allow_policy_migration=allow_numerical_policy_migration,
+            )
+            if scaler_restore_action != "restored":
+                print(f"GradScaler resume action: {scaler_restore_action}")
 
         if start_step > steps:
             raise ValueError(
@@ -1151,6 +1270,8 @@ def train_model(
         # "precision" describes autocast only; it does not describe parameter storage.
         "precision": "bf16" if use_bf16 else "fp16" if use_fp16 else "fp32",
         "autocast_precision": "bf16" if use_bf16 else "fp16" if use_fp16 else "off",
+        "numerical_policy": numerical_policy,
+        "numerical_policy_migrations": contract.get("numerical_policy_migrations", []),
         "trainable_parameter_dtypes": sorted({str(parameter.dtype) for parameter in model.parameters()}),
         "trainable_weight_policy": "fp32-master-q2-ste",
         "deployment_matrix_weight_format": "qmini-packed-v2",

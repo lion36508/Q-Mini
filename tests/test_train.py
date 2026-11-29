@@ -7,7 +7,7 @@ import torch
 from qmini.export import verify_packed_export
 from qmini.train import (
     SupervisedWindowIndex, _evaluate, _masked_cross_entropy,
-    _masked_cross_entropy_sum, _sample_batch, train_model,
+    _masked_cross_entropy_sum, _restore_grad_scaler_state, _sample_batch, train_model,
 )
 from qmini.data import prepare_token_streams
 from qmini.tokenizer import train_tokenizer
@@ -803,3 +803,181 @@ def test_finetuning_rejects_legacy_q2_version_packed_source(
             eval_every=1, save_every=1, eval_batches=1,
             init_from=source_dir / "model.qmini.npz",
         )
+
+
+
+def test_resume_fails_closed_on_numerical_policy_change_and_records_opt_in_migration(
+    tiny_config, tmp_path
+):
+    train_bin = tmp_path / "policy-train.bin"
+    valid_bin = tmp_path / "policy-valid.bin"
+    _write_stream(train_bin, tiny_config.vocab_size, 256, 8801)
+    _write_stream(valid_bin, tiny_config.vocab_size, 256, 8802)
+    run = tmp_path / "policy-run"
+
+    train_model(
+        tiny_config, train_bin, valid_bin, run,
+        steps=1, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+    )
+    checkpoint_path = run / "latest.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    saved_policy = dict(checkpoint["resume_contract"]["numerical_policy"])
+    assert saved_policy["device_type"] in {"cpu", "cuda"}
+    assert saved_policy["autocast_dtype"] in {"off", "float16", "bfloat16"}
+    assert checkpoint["resume_contract"]["numerical_policy_migrations"] == []
+
+    # Simulate a checkpoint created on a CUDA FP16 runtime without requiring
+    # CUDA hardware in CPU CI. Keep the saved policy and scaler state consistent.
+    altered_policy = dict(saved_policy)
+    altered_policy.update({
+        "device_type": "cuda",
+        "device": "cuda",
+        "device_name": "Simulated NVIDIA T4",
+        "device_capability": [7, 5],
+        "autocast_enabled": True,
+        "autocast_dtype": "float16",
+        "grad_scaler_enabled": True,
+        "cuda_runtime_version": "simulated",
+    })
+    checkpoint["resume_contract"]["numerical_policy"] = altered_policy
+    checkpoint["scaler"] = {
+        "scale": 65536.0,
+        "growth_factor": 2.0,
+        "backoff_factor": 0.5,
+        "growth_interval": 2000,
+        "_growth_tracker": torch.tensor(0, dtype=torch.int32),
+    }
+    torch.save(checkpoint, checkpoint_path)
+
+    resume_kwargs = dict(
+        steps=2, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+        resume=True, extend_schedule=True,
+    )
+    with pytest.raises(ValueError, match="Resume numerical policy mismatch"):
+        train_model(tiny_config, train_bin, valid_bin, run, **resume_kwargs)
+
+    train_model(
+        tiny_config, train_bin, valid_bin, run,
+        **resume_kwargs,
+        allow_numerical_policy_migration=True,
+    )
+    migrated = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    history = migrated["resume_contract"]["numerical_policy_migrations"]
+    assert len(history) == 1
+    assert history[0]["step"] == 1
+    assert history[0]["from"] == altered_policy
+    assert history[0]["to"] == saved_policy
+    manifest = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    assert manifest["numerical_policy"] == saved_policy
+    assert manifest["numerical_policy_migrations"] == history
+
+
+def test_grad_scaler_resume_restores_or_resets_only_under_explicit_policy():
+    class FakeScaler:
+        def __init__(self):
+            self.loaded = []
+
+        def load_state_dict(self, state):
+            self.loaded.append(dict(state))
+
+    enabled_state = {"scale": 65536.0, "growth_factor": 2.0}
+    scaler = FakeScaler()
+    action = _restore_grad_scaler_state(
+        scaler,
+        current_enabled=True,
+        saved_state=enabled_state,
+        saved_enabled=True,
+        allow_policy_migration=False,
+    )
+    assert action == "restored"
+    assert scaler.loaded == [enabled_state]
+
+    # CPU/FP32 -> CUDA/FP16: retain the new scaler's initial state rather than
+    # trying to load the empty state dict emitted by a disabled source scaler.
+    scaler = FakeScaler()
+    action = _restore_grad_scaler_state(
+        scaler,
+        current_enabled=True,
+        saved_state={},
+        saved_enabled=False,
+        allow_policy_migration=True,
+    )
+    assert action == "initialized"
+    assert scaler.loaded == []
+
+    # CUDA/FP16 -> CPU/FP32 or CUDA/BF16: discard the old dynamic scale.
+    scaler = FakeScaler()
+    action = _restore_grad_scaler_state(
+        scaler,
+        current_enabled=False,
+        saved_state=enabled_state,
+        saved_enabled=True,
+        allow_policy_migration=True,
+    )
+    assert action == "discarded"
+    assert scaler.loaded == []
+
+    with pytest.raises(ValueError, match="explicit numerical-policy migration"):
+        _restore_grad_scaler_state(
+            FakeScaler(),
+            current_enabled=True,
+            saved_state={},
+            saved_enabled=False,
+            allow_policy_migration=False,
+        )
+
+    with pytest.raises(ValueError, match="disagrees with its saved numerical policy"):
+        _restore_grad_scaler_state(
+            FakeScaler(),
+            current_enabled=False,
+            saved_state=enabled_state,
+            saved_enabled=False,
+            allow_policy_migration=True,
+        )
+
+
+def test_legacy_resume_requires_separate_numerical_policy_migration_opt_in(
+    tiny_config, tmp_path
+):
+    train_bin = tmp_path / "legacy-policy-train.bin"
+    valid_bin = tmp_path / "legacy-policy-valid.bin"
+    _write_stream(train_bin, tiny_config.vocab_size, 256, 9911)
+    _write_stream(valid_bin, tiny_config.vocab_size, 256, 9912)
+    run = tmp_path / "legacy-policy-run"
+
+    train_model(
+        tiny_config, train_bin, valid_bin, run,
+        steps=1, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+    )
+    checkpoint_path = run / "latest.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    checkpoint.pop("resume_contract")
+    torch.save(checkpoint, checkpoint_path)
+
+    common = dict(
+        steps=2, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+        resume=True, extend_schedule=True, allow_legacy_resume=True,
+    )
+    with pytest.raises(ValueError, match="Legacy checkpoint has no saved numerical policy"):
+        train_model(tiny_config, train_bin, valid_bin, run, **common)
+
+    with pytest.warns(
+        RuntimeWarning,
+        match="Legacy checkpoint accepted without dataset and optimizer-contract verification",
+    ):
+        train_model(
+            tiny_config, train_bin, valid_bin, run,
+            **common,
+            allow_numerical_policy_migration=True,
+        )
+    migrated = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    history = migrated["resume_contract"]["numerical_policy_migrations"]
+    assert len(history) == 1
+    assert history[0]["step"] == 1
+    assert history[0]["from"] is None
+    assert history[0]["reason"] == "legacy checkpoint did not record a numerical policy"
+    assert history[0]["to"]["device_type"] == "cpu"
