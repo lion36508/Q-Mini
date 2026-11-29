@@ -1121,3 +1121,38 @@ def test_mtp_decoder_rejects_nonfinite_or_nonpositive_temperature():
             pass
         else:
             raise AssertionError("Invalid decoding temperature was accepted")
+
+
+
+def test_causal_sinkhorn_router_resets_row_history_at_eos():
+    from qmini_ldl_v5_complete import CausalSinkhornRouter
+
+    torch.manual_seed(149)
+    router = CausalSinkhornRouter(
+        d_model=20, n_experts=4, top_k=2, rho=0.9, sinkhorn_iters=5
+    ).eval()
+    x = torch.randn(3, 8, 20)
+    skewed_state = torch.tensor([
+        [0.97, 0.01, 0.01, 0.01],
+        [0.01, 0.97, 0.01, 0.01],
+        [0.01, 0.01, 0.97, 0.01],
+    ])
+    eos = torch.zeros(3, 8, dtype=torch.bool)
+    eos[:, 0] = True
+    idx_reset, weight_reset, state_reset = router(
+        x, initial_load=skewed_state, eos_mask=eos, return_state=True
+    )
+    idx_base, weight_base, state_base = router(
+        x, initial_load=None, eos_mask=eos, return_state=True
+    )
+    assert torch.equal(idx_reset, idx_base)
+    assert torch.allclose(weight_reset, weight_base, atol=1e-7)
+    assert torch.allclose(state_reset, state_base, atol=1e-7)
+
+    # Resetting one row in the middle cannot perturb another row's load history.
+    eos_middle = torch.zeros(3, 8, dtype=torch.bool)
+    eos_middle[1, 4] = True
+    _, _, mixed_state = router(x, initial_load=skewed_state, eos_mask=eos_middle, return_state=True)
+    _, _, untouched_state = router(x, initial_load=skewed_state, return_state=True)
+    assert torch.allclose(mixed_state[0], untouched_state[0], atol=1e-7)
+    assert torch.allclose(mixed_state[2], untouched_state[2], atol=1e-7)
