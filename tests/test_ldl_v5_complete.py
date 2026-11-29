@@ -1493,3 +1493,79 @@ def test_train_stream_respects_caller_selected_recurrent_loop_count():
         pass
     else:
         raise AssertionError("Non-integer recurrent loop count was accepted")
+
+
+
+def test_recurrent_memory_state_mapping_rejects_missing_and_mismatched_tensors():
+    from qmini_ldl_v5_complete import InductionCopyCircuit, ZAME6Memory
+
+    memory = ZAME6Memory(16, n_banks=2, top_banks=1, n_slots=4)
+    x = torch.randn(1, 3, 16)
+    _, memory_state = memory(x)
+    missing = dict(memory_state)
+    missing.pop("epi_k")
+    try:
+        memory(x, state=missing)
+    except ValueError as exc:
+        assert "state keys differ" in str(exc)
+    else:
+        raise AssertionError("Incomplete ZAME state was accepted")
+
+    wrong_shape = dict(memory_state)
+    wrong_shape["banks"] = torch.zeros(1, 1, 2, 16)
+    try:
+        memory(x, state=wrong_shape)
+    except ValueError as exc:
+        assert "shape/type mismatch" in str(exc)
+    else:
+        raise AssertionError("Mismatched ZAME state tensor was accepted")
+
+    induction = InductionCopyCircuit(16, n_slots=4)
+    _, induction_state = induction(x)
+    wrong_cursor = dict(induction_state)
+    wrong_cursor["cursor"] = torch.zeros(2, dtype=torch.long)
+    try:
+        induction(x, state=wrong_cursor)
+    except ValueError as exc:
+        assert "shape/type mismatch" in str(exc)
+    else:
+        raise AssertionError("Mismatched induction state was accepted")
+
+
+def test_router_rejects_nonfinite_negative_or_empty_load_state():
+    from qmini_ldl_v5_complete import CausalSinkhornRouter
+
+    router = CausalSinkhornRouter(12, n_experts=4, top_k=2).eval()
+    x = torch.randn(2, 3, 12)
+    for invalid in (
+        torch.tensor([[float("nan"), 0.3, 0.3, 0.4]] * 2),
+        torch.tensor([[-0.1, 0.5, 0.3, 0.3]] * 2),
+        torch.zeros(2, 4),
+    ):
+        try:
+            router(x, initial_load=invalid)
+        except ValueError as exc:
+            assert "initial_load" in str(exc)
+        else:
+            raise AssertionError("Invalid router load state was accepted")
+
+
+def test_model_rejects_partial_persistent_alu_state():
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    ids = torch.randint(0, 16, (1, 3))
+    incomplete = {"alu_registers": torch.zeros(1, 32, dtype=torch.float64)}
+    try:
+        model(ids, states=incomplete)
+    except ValueError as exc:
+        assert "both registers and valid mask" in str(exc)
+    else:
+        raise AssertionError("Partial ALU state was accepted")
+    try:
+        model(ids, alu_registers=torch.zeros(1, 32, dtype=torch.float64))
+    except ValueError as exc:
+        assert "provide both registers and valid mask" in str(exc)
+    else:
+        raise AssertionError("Partial explicit ALU input was accepted")
