@@ -135,7 +135,7 @@ def unpack_base5_nodiv(data: bytes, n_elems: int) -> np.ndarray:
 
 
 
-CSD_MANTISSA_LUT = (1.0, 1.25, 1.5, 1.75)
+DYADIC_MANTISSA_LUT = (1.0, 1.25, 1.5, 1.75)
 
 
 def pack_6bit_scales(scales: np.ndarray) -> bytes:
@@ -174,9 +174,9 @@ def unpack_6bit_scales(data: bytes, n_scales: int) -> np.ndarray:
 
 
 def _encode_scales_6bit(scale: torch.Tensor) -> np.ndarray:
-    """Nearest log-domain member of the 64-value CSD dyadic scale codebook."""
+    """Nearest log-domain member of the 64-value log-dyadic scale codebook."""
     exp = torch.arange(-12, 4, device=scale.device, dtype=torch.float32)
-    mant = torch.tensor(CSD_MANTISSA_LUT, device=scale.device, dtype=torch.float32)
+    mant = torch.tensor(DYADIC_MANTISSA_LUT, device=scale.device, dtype=torch.float32)
     candidates = (torch.pow(2.0, exp[:, None]) * mant[None, :]).reshape(64)
     target = scale.float().clamp(min=float(candidates.min()), max=float(candidates.max()))
     error = (
@@ -189,7 +189,7 @@ def _encode_scales_6bit(scale: torch.Tensor) -> np.ndarray:
 def _decode_scales_6bit(codes: np.ndarray) -> torch.Tensor:
     values = torch.from_numpy(np.asarray(codes, dtype=np.uint8).copy()).long()
     exponent = torch.div(values, 4, rounding_mode="floor") - 12
-    mantissa = torch.tensor(CSD_MANTISSA_LUT, dtype=torch.float32)[values % 4]
+    mantissa = torch.tensor(DYADIC_MANTISSA_LUT, dtype=torch.float32)[values % 4]
     return mantissa * torch.pow(2.0, exponent.float())
 
 
