@@ -1,6 +1,8 @@
 """Numerically safe primitives for low-precision and sparse neural networks."""
 from __future__ import annotations
 
+import math
+
 from typing import Sequence
 
 import torch
@@ -8,8 +10,13 @@ from torch import nn
 
 
 def _validate_eps(eps: float, name: str = "eps") -> None:
-    if not isinstance(eps, (int, float)) or not float(eps) > 0:
-        raise ValueError(f"{name} must be a positive number.")
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or not math.isfinite(float(eps))
+        or float(eps) <= 0
+    ):
+        raise ValueError(f"{name} must be a finite positive number.")
 
 
 def safe_norm(
