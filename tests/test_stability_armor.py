@@ -332,3 +332,13 @@ def test_causal_router_rejects_invalid_logits_and_stream_state() -> None:
     bad_state.ema_col_load = torch.tensor([0.5, 0.5, 0.5, 0.5])
     with pytest.raises(ValueError, match="must sum to 1.0"):
         router.forward_logits(logits, state=bad_state)
+
+
+def test_preflight_does_not_swallow_internal_forward_typeerror() -> None:
+    class BrokenForward(nn.Module):
+        def forward(self, input_ids, targets=None):
+            raise TypeError("internal forward contract bug")
+
+    auditor = PreFlightAuditor(BrokenForward(), vocab_size=16, seq_len=4)
+    with pytest.raises(TypeError, match="internal forward contract bug"):
+        auditor._forward(torch.zeros(1, 4, dtype=torch.long), torch.zeros(1, 4, dtype=torch.long))
