@@ -193,7 +193,7 @@ class LossGatedCurriculum:
         self.ema_decay = float(ema_decay)
         self.stage = 0
         self.stage_steps = 0
-        self.loss_ema: float | None = None
+        self.loss_ema: torch.Tensor | None = None
 
     def current_schedule(self) -> dict[str, float | int]:
         stage = self.stages[self.stage]
@@ -211,20 +211,21 @@ class LossGatedCurriculum:
             if isinstance(loss, torch.Tensor) else float(loss)
         )
         self.stage_steps += 1
-        if torch.isfinite(torch.tensor(value)).item():
+        loss_tensor = torch.tensor(value, dtype=torch.float32)
+        if bool(torch.isfinite(loss_tensor)):
             if self.loss_ema is None:
-                self.loss_ema = value
+                self.loss_ema = loss_tensor
             else:
                 self.loss_ema = (
                     self.ema_decay * self.loss_ema
-                    + (1.0 - self.ema_decay) * value
+                    + (1.0 - self.ema_decay) * loss_tensor
                 )
 
         if self.stage < len(self.stages) - 1:
             current = self.stages[self.stage]
             below_threshold = (
                 self.loss_ema is not None
-                and self.loss_ema <= float(current["loss_threshold"])
+                and float(self.loss_ema.item()) <= float(current["loss_threshold"])
             )
             reached_safety_limit = self.stage_steps >= int(current["max_steps"])
             if below_threshold or reached_safety_limit:
