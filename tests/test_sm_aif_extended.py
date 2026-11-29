@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from qmini.research.sm_aif import (
+    FiniteBayesianLens,
     FiniteCausalModel,
     bind,
     build_graph_sheaf_coboundary,
@@ -302,3 +303,49 @@ def test_causal_model_rejects_malformed_cpt_normalization():
             parents=((),),
             conditional_tables=(torch.tensor([0.2, 0.2]),),
         )
+
+
+def test_sheaf_rejects_missing_restriction_maps_for_nonempty_edge_set():
+    with pytest.raises(TypeError, match="Every edge must provide"):
+        build_graph_sheaf_coboundary(
+            2, [(0, 1)], [1, 1], [1], [None], [None]
+        )
+
+
+def test_vsa_rejects_empty_hypervectors():
+    with pytest.raises(ValueError, match="at least one symbol"):
+        bind(torch.empty(0), torch.empty(0))
+
+
+def test_causal_enumeration_has_an_explicit_state_space_cap():
+    with pytest.raises(ValueError, match="exceeding max_joint_states"):
+        FiniteCausalModel(
+            cardinalities=(2, 2, 2),
+            parents=((), (), ()),
+            conditional_tables=(
+                torch.tensor([0.5, 0.5]),
+                torch.tensor([0.5, 0.5]),
+                torch.tensor([0.5, 0.5]),
+            ),
+            max_joint_states=4,
+        )
+
+
+def test_sinkhorn_rejects_zero_dimensional_point_clouds():
+    with pytest.raises(ValueError, match="Point clouds"):
+        sinkhorn_transport(
+            torch.empty((2, 0)),
+            torch.empty((3, 0)),
+            torch.tensor([0.5, 0.5]),
+            torch.tensor([1/3, 1/3, 1/3]),
+        )
+
+
+def test_bayesian_lens_composition_export_and_zero_mass_semantics():
+    prior = torch.tensor([0.4, 0.6], dtype=torch.float64)
+    channel = torch.tensor([[0.8, 0.2], [0.1, 0.9]], dtype=torch.float64)
+    lens = FiniteBayesianLens(prior, channel)
+    assert torch.all(lens.disintegration.defined)
+    posterior = lens.update(1)
+    expected = torch.tensor([0.08, 0.54], dtype=torch.float64) / 0.62
+    assert torch.allclose(posterior, expected)
