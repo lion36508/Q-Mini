@@ -26,6 +26,15 @@ import torch.nn.functional as F
 
 SYM5 = (-1.5, -0.5, 0.0, 0.5, 1.5)
 
+# Archive reader limits: reject oversized headers/files and bound zlib output
+# before allocating tensor payloads. This is a Python reference-loader safety
+# limit; native runtimes should stream tensor payloads rather than materialize
+# the complete state dictionary.
+MAX_QMA_ARCHIVE_BYTES = 2 * 1024**3
+MAX_QMA_HEADER_BYTES = 16 * 1024**2
+MAX_QMA_BODY_BYTES = 2 * 1024**3
+
+
 
 def _positive_int(value, name):
     if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
@@ -325,14 +334,21 @@ def save_qma_v2(
     compressed_body = zlib.compress(raw_body, level=9)
     compressed = len(compressed_body) < len(raw_body)
     payload = compressed_body if compressed else raw_body
+    if len(raw_body) > MAX_QMA_BODY_BYTES:
+        raise ValueError(
+            f"QMA6 uncompressed payload exceeds the {MAX_QMA_BODY_BYTES}-byte safety limit."
+        )
     header = {
         "format": "qmini-ldl-5sym-v2",
         "config": config or {},
         "compressed": compressed,
+        "body_byte_len": len(raw_body),
         "tokenizer_byte_len": len(tokenizer_payload),
         "tensors": tensor_meta,
     }
     header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(header_bytes) > MAX_QMA_HEADER_BYTES:
+        raise ValueError("QMA6 JSON header exceeds the configured safety limit.")
     # Protect tensor metadata and configuration as well as the tensor body.
     crc = zlib.crc32(header_bytes + raw_body) & 0xFFFFFFFF
     destination = Path(path)
@@ -362,21 +378,69 @@ def save_qma_v2(
 
 
 def load_qma_v2(path: str | Path):
-    """Validate QMA6 CRC and reconstruct a float32-compatible state dictionary."""
-    raw = Path(path).read_bytes()
-    if len(raw) < 12 or raw[:4] != b"QMA6":
+    """Validate a bounded QMA6 archive and reconstruct its state dictionary."""
+    source = Path(path)
+    try:
+        archive_size = source.stat().st_size
+    except OSError as exc:
+        raise ValueError("Unable to stat QMA6 archive.") from exc
+    if archive_size < 12 or archive_size > MAX_QMA_ARCHIVE_BYTES:
+        raise ValueError(
+            f"QMA6 archive size is outside the allowed range [12, {MAX_QMA_ARCHIVE_BYTES}]."
+        )
+    raw = source.read_bytes()
+    if raw[:4] != b"QMA6":
         raise ValueError("Invalid or truncated QMA6 archive.")
     header_len = struct.unpack("<I", raw[4:8])[0]
-    if header_len <= 0 or 8 + header_len + 4 > len(raw):
-        raise ValueError("Invalid QMA6 header length.")
+    if header_len <= 0 or header_len > MAX_QMA_HEADER_BYTES or 8 + header_len + 4 > len(raw):
+        raise ValueError("Invalid or oversized QMA6 header length.")
     try:
-        header_bytes = raw[8:8 + header_len]
-        header = json.loads(header_bytes.decode("utf-8"))
+        header = json.loads(raw[8:8 + header_len].decode("utf-8"))
         expected_crc = struct.unpack("<I", raw[8 + header_len:12 + header_len])[0]
         payload = raw[12 + header_len:]
-        body = zlib.decompress(payload) if header["compressed"] else payload
-    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, struct.error, zlib.error) as exc:
-        raise ValueError("Malformed QMA6 header or compressed payload.") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError, struct.error) as exc:
+        raise ValueError("Malformed QMA6 header.") from exc
+    if not isinstance(header, dict):
+        raise ValueError("QMA6 header root must be a JSON object.")
+    declared_body_len = header.get("body_byte_len")
+    if (
+        isinstance(declared_body_len, bool)
+        or not isinstance(declared_body_len, int)
+        or declared_body_len < 0
+        or declared_body_len > MAX_QMA_BODY_BYTES
+    ):
+        raise ValueError("QMA6 declared body length is missing or exceeds the safety limit.")
+
+    if header.get("compressed") is True:
+        try:
+            decompressor = zlib.decompressobj()
+            # One byte above the declared size detects expansion beyond the
+            # archive contract without allowing an unbounded decompression.
+            body = decompressor.decompress(payload, declared_body_len + 1)
+            if len(body) > declared_body_len or decompressor.unconsumed_tail:
+                raise ValueError("QMA6 compressed payload exceeds its declared body length.")
+            body += decompressor.flush()
+        except zlib.error as exc:
+            raise ValueError("Malformed compressed QMA6 body.") from exc
+        if (
+            len(body) != declared_body_len
+            or not decompressor.eof
+            or decompressor.unused_data
+            or decompressor.unconsumed_tail
+        ):
+            raise ValueError("QMA6 compressed body length or stream framing is invalid.")
+    elif header.get("compressed") is False:
+        body = payload
+        if len(body) != declared_body_len:
+            raise ValueError("QMA6 uncompressed body length does not match its header.")
+    else:
+        raise ValueError("QMA6 compressed flag must be a boolean.")
+
+    if header.get("format") != "qmini-ldl-5sym-v2":
+        raise ValueError("Unsupported QMA6 archive format.")
+    if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
+        raise ValueError("QMA6 CRC32 checksum mismatch.")
+
     if header.get("format") != "qmini-ldl-5sym-v2":
         raise ValueError("Unsupported QMA6 archive format.")
     if (zlib.crc32(header_bytes + body) & 0xFFFFFFFF) != expected_crc:
@@ -457,6 +521,8 @@ def load_qma_v2(path: str | Path):
                 state[name] = torch.from_numpy(array).float()
             else:
                 dtype = np.dtype(entry["dtype"])
+                if dtype.kind not in {"b", "i", "u", "f"}:
+                    raise ValueError(f"Unsupported or unsafe raw tensor dtype {dtype} for {name}.")
                 expected = math.prod(shape) * dtype.itemsize
                 if size != expected:
                     raise ValueError(f"Raw byte count mismatch for {name}.")
