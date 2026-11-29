@@ -215,3 +215,13 @@ def test_register_file_requires_numeric_registers_for_alu_operands():
 def test_parser_rejects_ambiguous_decimal_comma_instead_of_splitting_operands():
     with pytest.raises(NumberParseError, match="Comma-decimal notation is ambiguous"):
         TextALUNumberBridge().extract("The amount is 1,23 rupees.")
+
+
+def test_extraction_preserves_sentence_punctuation_and_context_window_boundaries():
+    prompt = "Boxes: 78493. Each unit costs 91284."
+    numbers = TextALUNumberBridge(context_chars=12).extract(prompt)
+    assert [item.value for item in numbers] == [Fraction(78493), Fraction(91284)]
+    assert numbers[0].left_context == "Boxes: "
+    assert numbers[0].right_context.startswith(". Each unit")
+    assert numbers[1].left_context.endswith("costs ")
+    assert numbers[1].right_context == "."
