@@ -1410,6 +1410,10 @@ class QMiniLDLv5(nn.Module):
             raise ValueError(
                 f"ALU registers and valid mask must have shape {expected_register_shape}."
             )
+        if eos_mask is not None:
+            reset_rows = eos_mask.any(dim=1)
+            registers = torch.where(reset_rows[:, None], 0.0, registers)
+            register_valid = register_valid & (~reset_rows[:, None])
         alu_hidden = final[:, -1, :]
         out["sheaf_energy"] = sheaf_energy
         out["sheaf_loss"] = sheaf_energy.mean()
@@ -1432,9 +1436,9 @@ class QMiniLDLv5(nn.Module):
             out["logits"] = logits
             out_states["alu_registers"] = alu_result["registers"]
             out_states["alu_valid"] = alu_result["valid"]
-        elif previous_alu_registers is not None:
-            out_states["alu_registers"] = previous_alu_registers
-            out_states["alu_valid"] = previous_alu_valid
+        elif previous_alu_registers is not None or eos_mask is not None:
+            out_states["alu_registers"] = registers
+            out_states["alu_valid"] = register_valid
         out["states"] = out_states
         if targets is not None:
             ce = masked_ce(logits, targets, ignore_index)
