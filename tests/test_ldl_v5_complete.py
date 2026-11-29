@@ -1469,3 +1469,27 @@ def test_grpo_rejects_nonfinite_rewards_and_probabilities():
             pass
         else:
             raise AssertionError("Non-finite GRPO input was accepted")
+
+
+
+def test_train_stream_respects_caller_selected_recurrent_loop_count():
+    from qmini_ldl_v5_complete import QMiniLDLv5, train_stream
+
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=4, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ids = torch.randint(0, 20, (1, 4))
+    labels = torch.randint(0, 20, (1, 4))
+    result = train_stream(
+        model, optimizer, [(ids, labels)], n_loops=1,
+        carry_states=True,
+    )
+    assert len(result["final_states"]["router_loads"]) == 1
+    try:
+        train_stream(model, optimizer, [(ids, labels)], n_loops=1.5)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Non-integer recurrent loop count was accepted")
