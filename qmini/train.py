@@ -740,6 +740,44 @@ def _resume_contract(
     return contract
 
 
+
+def _restore_grad_scaler_state(
+    scaler: Any,
+    *,
+    current_enabled: bool,
+    saved_state: Any,
+    saved_enabled: bool,
+    allow_policy_migration: bool,
+) -> str:
+    """Restore or deliberately reset FP16 GradScaler state across a resume.
+
+    An enabled GradScaler has a non-empty state dict; a disabled scaler has an
+    empty one. A policy migration must never feed an empty CPU/BF16 state into
+    an enabled FP16 scaler, or silently carry an FP16 scale into an unscaled run.
+    """
+    if not isinstance(saved_state, dict):
+        raise ValueError("Checkpoint GradScaler state must be a dictionary.")
+    if bool(saved_state) != bool(saved_enabled):
+        raise ValueError(
+            "Checkpoint GradScaler state disagrees with its saved numerical policy."
+        )
+    if current_enabled == saved_enabled:
+        if current_enabled:
+            scaler.load_state_dict(saved_state)
+            return "restored"
+        return "disabled"
+    if not allow_policy_migration:
+        raise ValueError(
+            "GradScaler enabled state differs from the active numerical policy; "
+            "explicit numerical-policy migration is required."
+        )
+    if current_enabled:
+        # Keep the freshly constructed scaler's conservative initial scale.
+        return "initialized"
+    # The destination is unscaled (CPU/FP32 or CUDA/BF16); drop the old FP16 scale.
+    return "discarded"
+
+
 def _reconcile_metrics(path: Path, checkpoint_step: int) -> None:
     """Discard log rows newer than the last durable checkpoint after an interrupted run."""
     if not path.is_file():
@@ -1131,25 +1169,15 @@ def train_model(
                 if isinstance(saved_policy, dict)
                 else bool(saved_scaler_state)
             )
-            if use_fp16 and saved_scaler_enabled:
-                scaler.load_state_dict(saved_scaler_state)
-            elif use_fp16 and not saved_scaler_enabled:
-                if not allow_numerical_policy_migration:
-                    raise ValueError(
-                        "Resume checkpoint has no FP16 GradScaler state for the active "
-                        "FP16 policy; explicit numerical-policy migration is required."
-                    )
-                # Start a fresh dynamic scale under the explicitly migrated FP16
-                # policy. The migration is already recorded in the resume contract.
-            elif not use_fp16 and saved_scaler_enabled:
-                if not allow_numerical_policy_migration:
-                    raise ValueError(
-                        "Resume checkpoint contains FP16 GradScaler state but the active "
-                        "policy is unscaled; explicit numerical-policy migration is required."
-                    )
-                # A disabled scaler has no state to restore; discard the old scale.
-            elif use_fp16:
-                scaler.load_state_dict(saved_scaler_state)
+            scaler_restore_action = _restore_grad_scaler_state(
+                scaler,
+                current_enabled=use_fp16,
+                saved_state=saved_scaler_state,
+                saved_enabled=saved_scaler_enabled,
+                allow_policy_migration=allow_numerical_policy_migration,
+            )
+            if scaler_restore_action != "restored":
+                print(f"GradScaler resume action: {scaler_restore_action}")
 
         if start_step > steps:
             raise ValueError(
