@@ -412,13 +412,23 @@ def test_full_model_streaming_prefix_matches_batched_execution():
         top_banks=1, n_slots=8, max_loops=1, chunk_size=3,
     ).eval()
     ids = torch.randint(0, 48, (1, 9))
+    eos = torch.zeros_like(ids, dtype=torch.bool)
+    eos[0, 6] = True
     with torch.no_grad():
-        whole = model(ids, n_loops=1)
-        first = model(ids[:, :4], n_loops=1)
-        second = model(ids[:, 4:], states=first["states"], n_loops=1)
+        whole = model(ids, eos_mask=eos, n_loops=1)
+        first = model(ids[:, :4], eos_mask=eos[:, :4], n_loops=1)
+        second = model(
+            ids[:, 4:], states=first["states"],
+            eos_mask=eos[:, 4:], n_loops=1,
+        )
     assert torch.allclose(whole["logits"][:, 4:], second["logits"], atol=2e-5)
     assert torch.equal(whole["states"]["induction"]["cursor"],
                        second["states"]["induction"]["cursor"])
+    assert torch.allclose(
+        whole["states"]["router_loads"][0],
+        second["states"]["router_loads"][0],
+        atol=1e-7,
+    )
 
 
 
