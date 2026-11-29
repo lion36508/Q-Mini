@@ -980,13 +980,21 @@ def test_checkpoint_restore_rng_false_preserves_current_random_stream(tmp_path):
     model = nn.Linear(3, 2)
     path = tmp_path / "rng-opt-out.pt"
     save_ldl_checkpoint(path, model, step=2)
+    import random
+    import numpy as np
+
     torch.manual_seed(131)
-    random_before = torch.rand(5)
-    python_before = __import__("random").random()
-    numpy_before = float(__import__("numpy").random.random())
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    expected_torch = torch.rand(5)
+    expected_python = random.random()
+    expected_numpy = float(np.random.random())
+
     torch.manual_seed(131)
+    random.setstate(python_state)
+    np.random.set_state(numpy_state)
     model2 = nn.Linear(3, 2)
     load_ldl_checkpoint(path, model2, restore_rng=False)
-    assert torch.equal(torch.rand(5), random_before)
-    assert __import__("random").random() == python_before
-    assert float(__import__("numpy").random.random()) == numpy_before
+    assert torch.equal(torch.rand(5), expected_torch)
+    assert random.random() == expected_python
+    assert float(np.random.random()) == expected_numpy
