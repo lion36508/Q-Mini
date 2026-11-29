@@ -893,3 +893,15 @@ def test_train_stream_carries_detached_recurrent_states_and_checkpoints_them(tmp
     restored = load_ldl_checkpoint(checkpoint, clone, clone_optimizer)
     assert set(restored["stream_states"]) >= {"memory", "induction", "router_loads"}
     assert restored["stream_states"]["memory"]["banks"].device == next(clone.parameters()).device
+    next_batch = {
+        "input_ids": torch.randint(0, 28, (1, 4)),
+        "targets": torch.randint(0, 28, (1, 4)),
+    }
+    resumed = train_stream(
+        clone, clone_optimizer, [next_batch],
+        start_step=restored["step"], carry_states=True,
+        initial_states=restored["stream_states"],
+        checkpoint_path=checkpoint, checkpoint_every=1,
+    )
+    assert resumed["step"] == 3
+    assert set(resumed["final_states"]) >= {"memory", "induction", "router_loads"}
