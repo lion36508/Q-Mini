@@ -219,7 +219,7 @@ def test_tokenizer_aborts_when_source_manifest_changes_after_provenance_capture(
             validation_fraction=0.25,
         )
     assert not output.exists()
-    assert not Path(str(output) + ".qmini.json").exists()
+    assert not output.with_name(output.name + ".qmini.json").exists()
 
 
 def test_tokenizer_aborts_if_source_changes_while_lazy_iterator_is_consumed(
@@ -256,4 +256,4 @@ def test_tokenizer_aborts_if_source_changes_while_lazy_iterator_is_consumed(
             validation_fraction=0.25,
         )
     assert not output.exists()
-    assert not Path(str(output) + ".qmini.json").exists()
+    assert not output.with_name(output.name + ".qmini.json").exists()
