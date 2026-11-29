@@ -1941,3 +1941,32 @@ def test_model_rejects_malformed_per_loop_router_state():
             assert "router_loads" in str(exc)
         else:
             raise AssertionError("Malformed per-loop router state was accepted")
+
+
+def test_qma6_crc_protects_header_metadata_not_only_tensor_body(tmp_path):
+    import json
+    import struct
+    from qmini_ldl_v5_complete import GroupLiquidLinear, load_qma_v2, save_qma_v2
+
+    layer = GroupLiquidLinear(64, 8, bias=False)
+    archive = tmp_path / "metadata-crc.qma"
+    save_qma_v2(archive, layer, config={"k": 1})
+    raw = archive.read_bytes()
+    header_len = struct.unpack("<I", raw[4:8])[0]
+    header_start, header_end = 8, 8 + header_len
+    header = json.loads(raw[header_start:header_end].decode("utf-8"))
+    header["config"]["k"] = 2  # same encoded length; preserve body and saved CRC
+    tampered_header = json.dumps(
+        header, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    assert len(tampered_header) == header_len
+    archive.write_bytes(
+        b"QMA6" + struct.pack("<I", len(tampered_header))
+        + tampered_header + raw[header_end:]
+    )
+    try:
+        load_qma_v2(archive)
+    except ValueError as exc:
+        assert "CRC32 checksum mismatch" in str(exc)
+    else:
+        raise AssertionError("QMA6 loader accepted tampered tensor configuration metadata.")
