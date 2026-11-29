@@ -1135,6 +1135,8 @@ class QMiniLDLv5(nn.Module):
         self.final_norm = nn.LayerNorm(d_model)
         self.mtp_proj = GroupLiquidLinear(2 * d_model, d_model)
         self.alu = TrainableScratchpadALU(d_model)
+        self.alu_fuse = GroupLiquidLinear(d_model, d_model, bias=False)
+        self.alu_fuse_gate = nn.Parameter(torch.tensor(-2.0))
 
     @classmethod
     def nano_2m(cls):
@@ -1253,6 +1255,15 @@ class QMiniLDLv5(nn.Module):
             )
             out["alu"] = alu_result
             out["alu_embedding"] = alu_result["phi_num"]
+            # The verified numeric result is injected back into the final
+            # hidden state; language CE can therefore train the Fourier encoder
+            # and ALU fusion rather than leaving the number embedding detached.
+            numeric_delta = self.alu_fuse(alu_result["phi_num"].to(alu_hidden.dtype))
+            final_last = final[:, -1, :] + torch.sigmoid(self.alu_fuse_gate) * numeric_delta
+            final = torch.cat((final[:, :-1, :], final_last.unsqueeze(1)), dim=1)
+            logits = F.linear(final, self.embedding.weight)
+            out["h_final"] = final
+            out["logits"] = logits
             out_states["alu_registers"] = alu_result["registers"]
             out_states["alu_valid"] = alu_result["valid"]
         elif previous_alu_registers is not None:
