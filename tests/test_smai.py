@@ -2,6 +2,7 @@ import torch
 import pytest
 
 from qmini.smai import (
+    CellularSheafComplex,
     ControlBarrierSafetyFilter,
     DiscreteActiveInferencePlanner,
     EventThresholdGate,
@@ -161,3 +162,79 @@ def test_event_threshold_gate_only_marks_prediction_errors_above_threshold():
     assert result["active"].tolist() == [[False, False], [True, True]]
     assert int(result["event_count"]) == 2
     assert torch.isclose(result["active_fraction"], torch.tensor(0.5))
+
+
+def test_cellular_sheaf_coboundary_and_zero_laplacian_global_sections():
+    edge_index = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
+    sheaf = CellularSheafComplex(
+        n_vertices=3,
+        edge_index=edge_index,
+        vertex_dim=1,
+        edge_dim=1,
+    )
+    with torch.no_grad():
+        sheaf.tail_restriction.fill_(1.0)
+        sheaf.head_restriction.fill_(1.0)
+
+    constant_section = torch.ones(2, 3, 1)
+    compatible = sheaf(constant_section, return_laplacian=True)
+    assert torch.equal(compatible["coboundary"], torch.zeros(2, 2, 1))
+    assert torch.equal(compatible["energy"], torch.zeros(2))
+    laplacian = compatible["laplacian_0"]
+    assert torch.allclose(laplacian, laplacian.T, atol=1e-7)
+    assert torch.linalg.eigvalsh(laplacian).min() >= -1e-6
+    assert torch.allclose(
+        laplacian @ constant_section[0].reshape(-1),
+        torch.zeros(3),
+        atol=1e-7,
+    )
+
+    inconsistent_section = torch.tensor([[[1.0], [2.0], [4.0]]])
+    inconsistent = sheaf(inconsistent_section)
+    assert inconsistent["energy"].item() > 0.0
+    assert not bool(inconsistent["consistent"].item())
+
+
+def test_cellular_sheaf_persistent_h0_profile_tracks_edge_filtration():
+    sheaf = CellularSheafComplex(
+        n_vertices=3,
+        edge_index=torch.tensor([[0, 1], [1, 2]]),
+        vertex_dim=1,
+        edge_dim=1,
+        edge_filtration=torch.tensor([0.5, 1.0]),
+    )
+    profile = sheaf.persistent_h0_profile(torch.tensor([0.25, 0.5, 1.0]))
+    assert [item["active_edges"] for item in profile] == [0, 1, 2]
+    assert [item["h0_dimension_estimate"] for item in profile] == [3, 2, 1]
+
+
+def test_cellular_sheaf_restriction_maps_receive_gradient():
+    sheaf = CellularSheafComplex(
+        n_vertices=3,
+        edge_index=torch.tensor([[0, 1], [1, 2]]),
+        vertex_dim=2,
+        edge_dim=2,
+    )
+    sections = torch.randn(4, 3, 2, requires_grad=True)
+    loss = sheaf(sections)["energy"].mean()
+    loss.backward()
+    assert sections.grad is not None and torch.isfinite(sections.grad).all()
+    assert sheaf.tail_restriction.grad is not None
+    assert sheaf.head_restriction.grad is not None
+    assert torch.isfinite(sheaf.tail_restriction.grad).all()
+    assert torch.isfinite(sheaf.head_restriction.grad).all()
+
+
+def test_cellular_sheaf_empty_edge_complex_has_full_h0_kernel():
+    sheaf = CellularSheafComplex(
+        n_vertices=4,
+        edge_index=torch.empty(2, 0, dtype=torch.long),
+        vertex_dim=3,
+    )
+    sections = torch.randn(2, 4, 3)
+    result = sheaf(sections, return_laplacian=True)
+    assert result["coboundary"].shape == (2, 0, 3)
+    assert result["energy"].tolist() == [0.0, 0.0]
+    assert result["laplacian_0"].shape == (12, 12)
+    profile = sheaf.persistent_h0_profile(torch.tensor([0.0, 1.0]))
+    assert [item["h0_dimension_estimate"] for item in profile] == [12, 12]
