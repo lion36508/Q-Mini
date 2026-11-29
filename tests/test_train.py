@@ -936,3 +936,44 @@ def test_grad_scaler_resume_restores_or_resets_only_under_explicit_policy():
             saved_enabled=False,
             allow_policy_migration=True,
         )
+
+
+def test_legacy_resume_requires_separate_numerical_policy_migration_opt_in(
+    tiny_config, tmp_path
+):
+    train_bin = tmp_path / "legacy-policy-train.bin"
+    valid_bin = tmp_path / "legacy-policy-valid.bin"
+    _write_stream(train_bin, tiny_config.vocab_size, 256, 9911)
+    _write_stream(valid_bin, tiny_config.vocab_size, 256, 9912)
+    run = tmp_path / "legacy-policy-run"
+
+    train_model(
+        tiny_config, train_bin, valid_bin, run,
+        steps=1, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+    )
+    checkpoint_path = run / "latest.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    checkpoint.pop("resume_contract")
+    torch.save(checkpoint, checkpoint_path)
+
+    common = dict(
+        steps=2, batch_size=1, seq_len=8, grad_accum=1,
+        eval_every=1, save_every=1, eval_batches=1,
+        resume=True, extend_schedule=True, allow_legacy_resume=True,
+    )
+    with pytest.raises(ValueError, match="Legacy checkpoint has no saved numerical policy"):
+        train_model(tiny_config, train_bin, valid_bin, run, **common)
+
+    train_model(
+        tiny_config, train_bin, valid_bin, run,
+        **common,
+        allow_numerical_policy_migration=True,
+    )
+    migrated = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    history = migrated["resume_contract"]["numerical_policy_migrations"]
+    assert len(history) == 1
+    assert history[0]["step"] == 1
+    assert history[0]["from"] is None
+    assert history[0]["reason"] == "legacy checkpoint did not record a numerical policy"
+    assert history[0]["to"]["device_type"] == "cpu"
