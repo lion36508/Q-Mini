@@ -1569,3 +1569,37 @@ def test_model_rejects_partial_persistent_alu_state():
         assert "provide both registers and valid mask" in str(exc)
     else:
         raise AssertionError("Partial explicit ALU input was accepted")
+
+
+
+def test_qma6_export_rejects_nonfinite_weights_without_replacing_existing_file(tmp_path):
+    from qmini_ldl_v5_complete import save_qma_v2
+
+    model = nn.Linear(4, 3)
+    path = tmp_path / "safe-export.qma"
+    path.write_bytes(b"previous-valid-artifact")
+    with torch.no_grad():
+        model.weight[0, 0] = float("nan")
+    try:
+        save_qma_v2(path, model)
+    except ValueError as exc:
+        assert "non-finite" in str(exc)
+    else:
+        raise AssertionError("Non-finite QMA6 weights were accepted")
+    assert path.read_bytes() == b"previous-valid-artifact"
+
+
+def test_qma6_export_requires_bytes_like_tokenizer_and_json_config_type(tmp_path):
+    from qmini_ldl_v5_complete import save_qma_v2
+
+    model = nn.Linear(4, 3)
+    for kwargs in (
+        {"tokenizer_bytes": "not-bytes"},
+        {"config": ["not", "a", "mapping"]},
+    ):
+        try:
+            save_qma_v2(tmp_path / "bad.qma", model, **kwargs)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("Invalid QMA6 metadata type was accepted")
