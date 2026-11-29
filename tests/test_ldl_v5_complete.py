@@ -787,10 +787,16 @@ def test_atomic_checkpoint_restores_model_optimizer_scheduler_healer_and_rng(tmp
     assert clone_optimizer.param_groups[0]["lr"] == expected_lr
     assert clone_scheduler.state_dict() == expected_scheduler
     assert clone_healer.steps == healer.steps
-    for parameter in clone.parameters():
+    original_named = dict(model.named_parameters())
+    for name, parameter in clone.named_parameters():
+        original = original_named[name]
         assert torch.equal(
             clone_consolidator.fisher[id(parameter)],
-            consolidator.fisher[id(next(p for p in model.parameters() if p.shape == parameter.shape))],
+            consolidator.fisher[id(original)],
+        )
+        assert torch.equal(
+            clone_consolidator.residual[id(parameter)],
+            consolidator.residual[id(original)],
         )
     for key, value in expected_model.items():
         assert torch.equal(clone.state_dict()[key], value)
