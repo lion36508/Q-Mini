@@ -1514,14 +1514,14 @@ def train_one_batch(
         shield.backward(list(model.parameters()), output["ce_loss"], auxiliary)
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
     finite = bool(torch.isfinite(grad_norm))
-    if finite and consolidator is not None:
-        consolidator.accumulate_fisher(model)
     should_step = finite
     if healer is not None:
         should_step = healer.check_and_heal(
             model, optimizer, float(output["ce_loss"].detach()), float(grad_norm.detach())
         )
     if should_step:
+        if consolidator is not None:
+            consolidator.accumulate_fisher(model)
         optimizer.step()
     optimizer.zero_grad(set_to_none=True)
     metrics = {
