@@ -11,6 +11,7 @@ import copy
 import json
 import math
 import os
+from numbers import Integral
 import random
 import struct
 import zlib
@@ -27,9 +28,9 @@ SYM5 = (-1.5, -0.5, 0.0, 0.5, 1.5)
 
 
 def _positive_int(value, name):
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
         raise ValueError(f"{name} must be a positive integer.")
-    return value
+    return int(value)
 
 
 def safe_norm(x: torch.Tensor, dim=-1, keepdim=True, eps: float = 1e-6):
@@ -690,8 +691,12 @@ class CausalSinkhornRouter(nn.Module):
         sinkhorn_iters = _positive_int(sinkhorn_iters, "sinkhorn_iters")
         if not 1 <= top_k <= n_experts:
             raise ValueError("top_k must be in [1, n_experts].")
-        if tau <= 0 or not 0.0 <= rho < 1.0 or bias_lr < 0:
-            raise ValueError("Invalid Sinkhorn temperature, EMA, iterations or bias LR.")
+        if (
+            not math.isfinite(float(tau)) or tau <= 0
+            or not math.isfinite(float(rho)) or not 0.0 <= rho < 1.0
+            or not math.isfinite(float(bias_lr)) or bias_lr < 0
+        ):
+            raise ValueError("Invalid Sinkhorn temperature, EMA or bias LR.")
         self.n_experts, self.top_k, self.tau = n_experts, top_k, tau
         self.rho, self.sinkhorn_iters, self.bias_lr = rho, sinkhorn_iters, bias_lr
         self.proj = nn.Linear(d_model, n_experts)
@@ -1009,6 +1014,8 @@ class TrainableScratchpadALU(nn.Module):
 
 def ponder_exit_distribution(lambdas, prior_lambda=0.25):
     """PonderNet exit distribution and KL are accumulated entirely in FP32."""
+    if not math.isfinite(float(prior_lambda)) or not 0.0 < prior_lambda < 1.0:
+        raise ValueError("prior_lambda must be finite and in (0, 1).")
     lam = lambdas.float().clamp(1e-6, 1.0 - 1e-6)
     if lam.ndim < 1 or lam.shape[0] < 1:
         raise ValueError("At least one pondering step is required.")
@@ -1039,8 +1046,11 @@ class InductionCopyCircuit(nn.Module):
     def __init__(self, d_model: int, n_slots: int = 64, threshold: float = 0.92,
                  temperature: float = 0.05):
         super().__init__()
-        if n_slots < 1 or temperature <= 0:
-            raise ValueError("n_slots and temperature must be positive.")
+        n_slots = _positive_int(n_slots, "n_slots")
+        if not math.isfinite(float(temperature)) or temperature <= 0:
+            raise ValueError("Induction-copy temperature must be finite and positive.")
+        if not math.isfinite(float(threshold)):
+            raise ValueError("Induction-copy threshold must be finite.")
         self.d_model, self.n_slots = d_model, n_slots
         self.threshold, self.temperature = float(threshold), float(temperature)
         self.key_proj = GroupLiquidLinear(d_model, d_model, bias=False)
@@ -1131,6 +1141,8 @@ class FourierNumericalEncoder(nn.Module):
     """Signed magnitude, decimal mantissa and multi-frequency numerical features."""
     def __init__(self, d_model: int, n_freq: int = 8):
         super().__init__()
+        d_model = _positive_int(d_model, "d_model")
+        n_freq = _positive_int(n_freq, "n_freq")
         self.register_buffer(
             "frequencies",
             torch.tensor([math.pi * (2.0 ** index) for index in range(n_freq)],
@@ -1916,7 +1928,11 @@ class FisherSleepConsolidator:
 class FastTwoPassPCGradShield:
     """Two autograd passes: main CE plus projected, norm-capped auxiliary sum."""
     def __init__(self, max_aux_ratio=0.35, eps=1e-8):
-        self.max_aux_ratio, self.eps = max_aux_ratio, eps
+        if not math.isfinite(float(max_aux_ratio)) or max_aux_ratio < 0:
+            raise ValueError("max_aux_ratio must be finite and non-negative.")
+        if not math.isfinite(float(eps)) or eps <= 0:
+            raise ValueError("eps must be finite and positive.")
+        self.max_aux_ratio, self.eps = float(max_aux_ratio), float(eps)
 
     def backward(self, params, main_loss, aux_loss_sum=None):
         ps = [p for p in params if p.requires_grad]
@@ -1979,7 +1995,13 @@ def _cpu_tree(value):
 class AutoHealCircuitBreaker:
     """Rollback model AND optimizer state after repeated spikes/non-finite steps."""
     def __init__(self, model, optimizer, z_thresh=5.0, warmup=20, max_skips=3):
-        self.z_thresh, self.warmup, self.max_skips = z_thresh, warmup, max_skips
+        if not math.isfinite(float(z_thresh)) or z_thresh <= 0:
+            raise ValueError("z_thresh must be finite and positive.")
+        if not isinstance(warmup, int) or warmup < 0:
+            raise ValueError("warmup must be a non-negative integer.")
+        self.warmup = warmup
+        self.max_skips = _positive_int(max_skips, "max_skips")
+        self.z_thresh = float(z_thresh)
         self.steps, self.mu, self.var, self.skips = 0, 0.0, 1.0, 0
         self.snapshot_model = _cpu_tree(model.state_dict())
         self.snapshot_optimizer = _cpu_tree(optimizer.state_dict())
