@@ -39,9 +39,10 @@ def project_onto_affine_halfspace(
     if (
         not isinstance(nominal_action, torch.Tensor)
         or nominal_action.ndim != 1
+        or nominal_action.numel() < 1
         or nominal_action.dtype not in (torch.float32, torch.float64)
     ):
-        raise TypeError("nominal_action must be a rank-1 float32/float64 tensor.")
+        raise TypeError("nominal_action must be a non-empty rank-1 float32/float64 tensor.")
     if (
         not isinstance(normal, torch.Tensor)
         or normal.shape != nominal_action.shape
