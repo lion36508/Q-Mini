@@ -542,3 +542,24 @@ def test_mqar_overwrite_and_parity_benchmark_batch_contracts():
     result = evaluate_masked_accuracy(model, [(mqar_x, mqar_y), (parity_x, parity_y)])
     assert result["total"] == 8
     assert 0.0 <= result["accuracy"] <= 1.0
+
+
+
+def test_lossless_speculative_decoder_accepts_nested_stream_states():
+    from qmini_ldl_v5_complete import LosslessMTPSpeculativeDecoder
+
+    torch.manual_seed(89)
+    model = QMiniLDLv5(
+        vocab_size=40, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=8, max_loops=2, chunk_size=3,
+    ).eval()
+    decoder = LosslessMTPSpeculativeDecoder()
+    token = torch.tensor([[3]], dtype=torch.long)
+    first_tokens, state, accepted_1 = decoder.step(model, token, states=None)
+    assert len(first_tokens) == 2
+    assert "memory" in state and "induction" in state and "router_loads" in state
+    second_tokens, state_2, accepted_2 = decoder.step(
+        model, torch.tensor([[first_tokens[-1]]]), states=state
+    )
+    assert len(second_tokens) == 2
+    assert "memory" in state_2 and "induction" in state_2 and "router_loads" in state_2
