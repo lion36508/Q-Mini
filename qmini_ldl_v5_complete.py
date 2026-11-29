@@ -322,7 +322,6 @@ def save_qma_v2(
             })
 
     raw_body = b"".join(body_parts)
-    crc = zlib.crc32(raw_body) & 0xFFFFFFFF
     compressed_body = zlib.compress(raw_body, level=9)
     compressed = len(compressed_body) < len(raw_body)
     payload = compressed_body if compressed else raw_body
@@ -334,6 +333,8 @@ def save_qma_v2(
         "tensors": tensor_meta,
     }
     header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    # Protect tensor metadata and configuration as well as the tensor body.
+    crc = zlib.crc32(header_bytes + raw_body) & 0xFFFFFFFF
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".tmp")
@@ -369,7 +370,8 @@ def load_qma_v2(path: str | Path):
     if header_len <= 0 or 8 + header_len + 4 > len(raw):
         raise ValueError("Invalid QMA6 header length.")
     try:
-        header = json.loads(raw[8:8 + header_len].decode("utf-8"))
+        header_bytes = raw[8:8 + header_len]
+        header = json.loads(header_bytes.decode("utf-8"))
         expected_crc = struct.unpack("<I", raw[8 + header_len:12 + header_len])[0]
         payload = raw[12 + header_len:]
         body = zlib.decompress(payload) if header["compressed"] else payload
@@ -377,7 +379,7 @@ def load_qma_v2(path: str | Path):
         raise ValueError("Malformed QMA6 header or compressed payload.") from exc
     if header.get("format") != "qmini-ldl-5sym-v2":
         raise ValueError("Unsupported QMA6 archive format.")
-    if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
+    if (zlib.crc32(header_bytes + body) & 0xFFFFFFFF) != expected_crc:
         raise ValueError("QMA6 CRC32 checksum mismatch.")
 
     if not isinstance(header.get("config", {}), dict):
