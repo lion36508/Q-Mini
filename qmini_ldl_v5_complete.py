@@ -1543,6 +1543,8 @@ class QMiniLDLv5(nn.Module):
                 raise ValueError("eos_mask must have the same [batch, sequence] shape as input_ids.")
         if n_loops is not None:
             n_loops = _positive_int(n_loops, "n_loops")
+        if isinstance(ignore_index, bool) or not isinstance(ignore_index, Integral):
+            raise ValueError("ignore_index must be an integer.")
         if not math.isfinite(float(halt_threshold)) or not 0.0 < halt_threshold <= 1.0:
             raise ValueError("halt_threshold must be finite and in (0, 1].")
         if not isinstance(early_exit, bool):
