@@ -20,10 +20,11 @@ Current reference coverage:
 4. Categorical variational-free-energy posterior identity and one declared risk/ambiguity EFE decomposition.
 5. Finite discrete Sinkhorn marginals, transport coupling and convergence diagnostic.
 6. Discrete DAG joint/marginal/posterior computations and hard interventions.
-7. Bipolar VSA binding, bundling, permutation and retrieval.
-8. Finite-activity Esscher-tilted compound-Poisson mark law and terminal jump-diffusion sample.
-9. One-neuron LIF eligibility and three-factor update.
-10. One/multi affine half-space projection.
+7. Finite categorical Bayesian disintegration, zero-mass observation masks and prior-compatible lens composition.
+8. Bipolar VSA binding, bundling, permutation and retrieval.
+9. Finite-activity Esscher-tilted compound-Poisson mark law, bounded event allocation and terminal jump-diffusion sample.
+10. One-neuron LIF eligibility and three-factor update.
+11. One/multi affine half-space projection.
 
 Acceptance: all repository tests pass; edge cases for shape, dtype, non-finite input, impossible probability mass, malformed constraints and non-convergence are tested. Passing this stage does not establish a Jacobi-valid Poisson tensor, persistent cohomology, exact W2, or nonlinear closed-loop safety.
 
