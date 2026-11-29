@@ -172,12 +172,15 @@ def sequential_symplectic_zame(
 
 def chunkwise_symplectic_zame(
     q, k, v, alpha_pair, beta, theta, eos_mask=None, state=None,
-    chunk_size: int = 16, max_state_norm: Optional[float] = None,
+    chunk_size: int = 16,
 ):
-    """Chunk API with exact token recurrence and exact state handoff.
+    """Exact cumulative-phase chunkwise solve for the symplectic delta recurrence.
 
-    No claim of parallel speedup is made: per-token state updates are inherently
-    ordered here. Different chunk boundaries produce the same result.
+    The per-chunk lower-triangular solve is vectorized over token pairs. EOS starts
+    a new independent segment. The state passed in and returned is always in the
+    physical (unrotated) coordinate frame. No chunk-boundary clipping is applied:
+    a nonlinear clamp inside an exact linear scan would make results depend on
+    chunk_size.
     """
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive.")
@@ -185,19 +188,85 @@ def chunkwise_symplectic_zame(
     dv = v.shape[-1]
     s = (torch.zeros((bsz, heads, dv, dk), device=q.device, dtype=torch.float32)
          if state is None else state.float().clone())
+    alpha = alpha_pair.repeat_interleave(2, dim=-1).float()
     outputs = []
+
     for start in range(0, steps, chunk_size):
         end = min(start + chunk_size, steps)
-        eos = None if eos_mask is None else eos_mask[:, start:end]
-        out, s = sequential_symplectic_zame(
-            q[:, :, start:end], k[:, :, start:end], v[:, :, start:end],
-            alpha_pair[:, :, start:end], beta[:, :, start:end],
-            theta[:, :, start:end], eos, s, max_state_norm,
+        length = end - start
+        qc_raw = q[:, :, start:end].float()
+        kc_raw = k[:, :, start:end].float()
+        vc = v[:, :, start:end].float()
+        ac = alpha[:, :, start:end].clamp(1e-6, 1.0)
+        bc = beta[:, :, start:end].float().clamp(0.0, 1.99)
+        thc = theta[:, :, start:end].float()
+
+        phase = torch.cumsum(thc, dim=-2)
+        kc = apply_rot2d(kc_raw, phase)
+        qc = apply_rot2d(qc_raw, phase)
+
+        if eos_mask is None:
+            eos = torch.zeros((bsz, 1, length), device=q.device, dtype=torch.bool)
+        else:
+            eos = eos_mask[:, start:end].bool().unsqueeze(1)
+        segment = torch.cumsum(eos.to(torch.int64), dim=-1)
+        log_alpha = torch.where(eos.unsqueeze(-1), 0.0, torch.log(ac))
+        gamma = torch.cumsum(log_alpha, dim=-2)
+
+        lower_or_diag = torch.tril(torch.ones((length, length), device=q.device, dtype=torch.bool))
+        strictly_lower = torch.tril(
+            torch.ones((length, length), device=q.device, dtype=torch.bool), diagonal=-1
         )
-        outputs.append(out)
+        same_segment = segment.unsqueeze(-1).eq(segment.unsqueeze(-2))
+        valid_le = lower_or_diag.view(1, 1, length, length) & same_segment
+        valid_lt = strictly_lower.view(1, 1, length, length) & same_segment
+
+        diff = gamma.unsqueeze(-2) - gamma.unsqueeze(-3)
+        diff_safe = torch.where(
+            valid_le.unsqueeze(-1), diff.clamp(-60.0, 0.0), torch.full_like(diff, -60.0)
+        )
+        decay_ratio = torch.where(valid_le.unsqueeze(-1), torch.exp(diff_safe), 0.0)
+
+        lower = bc.unsqueeze(-1) * torch.einsum(
+            "bhtd,bhtjd,bhjd->bhtj", kc, decay_ratio, kc
+        )
+        lower = torch.where(valid_lt, lower, 0.0)
+
+        initial_segment = segment.eq(0).unsqueeze(-1)
+        gamma_in = torch.where(initial_segment, torch.exp(gamma.clamp(-60.0, 0.0)), 0.0)
+        k_in = gamma_in * kc
+        rhs = bc.unsqueeze(-1) * (
+            vc - torch.matmul(k_in, s.transpose(-1, -2))
+        )
+
+        eye = torch.eye(length, device=q.device, dtype=torch.float32)
+        update = torch.linalg.solve_triangular(
+            eye + lower, rhs, upper=False, unitriangular=True
+        )
+
+        query_mix = torch.einsum(
+            "bhtd,bhtjd,bhjd->bhtj", qc, decay_ratio, kc
+        )
+        query_mix = torch.where(valid_le, query_mix, 0.0)
+        chunk_out = (
+            torch.matmul(gamma_in * qc, s.transpose(-1, -2))
+            + torch.matmul(query_mix, update)
+        )
+        outputs.append(chunk_out)
+
+        end_in_initial_segment = segment[:, :, -1:].eq(0).unsqueeze(-1)
+        gamma_end = torch.where(
+            end_in_initial_segment,
+            torch.exp(gamma[:, :, -1:, :].clamp(-60.0, 0.0)),
+            0.0,
+        )
+        k_end = kc * decay_ratio[:, :, -1, :, :]
+        s_tilde = s * gamma_end + torch.matmul(update.transpose(-1, -2), k_end)
+        s = apply_rot2d(s_tilde, -phase[:, :, -1:, :])
+
     if not outputs:
         return q.new_zeros((bsz, heads, 0, dv)), s.to(q.dtype)
-    return torch.cat(outputs, dim=2), s.to(q.dtype)
+    return torch.cat(outputs, dim=2).to(q.dtype), s.to(q.dtype)
 
 
 class ZAME6Memory(nn.Module):
@@ -909,9 +978,17 @@ def run_self_tests():
     be = torch.rand(b, h, t) * 1.8
     theta = torch.randn(b, h, t, d // 2)
     eos = torch.zeros(b, t, dtype=torch.bool); eos[0, 7] = True; eos[1, 19] = True
-    full, sf = sequential_symplectic_zame(q, k, v, a, be, theta, eos)
-    chunk, sc = chunkwise_symplectic_zame(q, k, v, a, be, theta, eos, chunk_size=6)
+    initial_state = torch.randn(b, h, d, d)
+    full, sf = sequential_symplectic_zame(q, k, v, a, be, theta, eos, initial_state)
+    chunk, sc = chunkwise_symplectic_zame(
+        q, k, v, a, be, theta, eos, initial_state, chunk_size=6
+    )
     assert torch.allclose(full, chunk, atol=1e-5) and torch.allclose(sf, sc, atol=1e-5)
+    chunk_other, state_other = chunkwise_symplectic_zame(
+        q, k, v, a, be, theta, eos, initial_state, chunk_size=11
+    )
+    assert torch.allclose(chunk, chunk_other, atol=1e-5)
+    assert torch.allclose(sc, state_other, atol=1e-5)
 
     # 5. Causal ZAME prefix is independent of a perturbed suffix.
     mem = ZAME6Memory(32, n_banks=3, top_banks=2, n_slots=8, chunk_size=5).eval()
