@@ -1207,7 +1207,8 @@ class QMiniLDLv5(nn.Module):
                 n_loops=None, ignore_index=-100, alu_targets=None,
                 run_alu=False, alu_registers=None, alu_valid=None,
                 alu_command=None, alu_sample=False, alu_rewards=None,
-                alu_old_log_prob=None, input_embedding_perturbation=None):
+                alu_old_log_prob=None, input_embedding_perturbation=None,
+                early_exit=False, halt_threshold=0.99):
         if input_ids.ndim != 2 or input_ids.shape[0] < 1 or input_ids.shape[1] < 1:
             raise ValueError("input_ids must have non-empty shape [batch, sequence].")
         if targets is not None:
@@ -1220,6 +1221,8 @@ class QMiniLDLv5(nn.Module):
                 raise ValueError("eos_mask must have the same [batch, sequence] shape as input_ids.")
         if n_loops is not None and int(n_loops) < 1:
             raise ValueError("n_loops must be positive or None.")
+        if not math.isfinite(float(halt_threshold)) or not 0.0 < halt_threshold <= 1.0:
+            raise ValueError("halt_threshold must be finite and in (0, 1].")
         h = self.embedding(input_ids)
         if input_embedding_perturbation is not None:
             if input_embedding_perturbation.shape != h.shape:
@@ -1238,8 +1241,16 @@ class QMiniLDLv5(nn.Module):
         streams, sheaf_energy = self.sheaf(streams)
         anchor = streams.mean(dim=2)
         s = torch.zeros_like(anchor) if not self.training else 0.05 * torch.tanh(anchor)
-        count = max(1, min(self.max_loops, int(n_loops or 2)))
+        use_early_exit = bool(early_exit) and not self.training
+        count = (
+            max(1, min(self.max_loops, int(n_loops or self.max_loops)))
+            if use_early_exit
+            else max(1, min(self.max_loops, int(n_loops or 2)))
+        )
         loop_states, lams, route_assignments = [], [], []
+        remaining_mass = torch.ones(
+            input_ids.shape, device=input_ids.device, dtype=torch.float32
+        )
         previous_router_loads = states.get("router_loads") if states is not None else None
         next_router_loads = []
         for loop_index in range(count):
@@ -1266,7 +1277,17 @@ class QMiniLDLv5(nn.Module):
             dt = 0.05 + 0.90 * torch.sigmoid(self.loop_gate(torch.cat((s, anchor), dim=-1)).float())
             s = (1.0 - dt) * s + dt * proposal
             loop_states.append(s)
-            lams.append(torch.sigmoid(self.halt(self.final_norm(s)).squeeze(-1).float()))
+            lambda_i = torch.sigmoid(self.halt(self.final_norm(s)).squeeze(-1).float())
+            lams.append(lambda_i)
+            if use_early_exit:
+                remaining_mass = remaining_mass * (1.0 - lambda_i).clamp_min(1e-8)
+                if bool(torch.all((1.0 - remaining_mass) >= halt_threshold)):
+                    # Preserve the small residual probability by assigning it to
+                    # the same final state; ponder_exit_distribution treats its
+                    # final step as the unspent mass.
+                    loop_states.append(s)
+                    lams.append(torch.ones_like(lambda_i))
+                    break
         if self.training and route_assignments:
             self.router.update_sequence_load(torch.cat(route_assignments, dim=1))
         probs, ponder_kl = ponder_exit_distribution(torch.stack(lams, dim=0))
