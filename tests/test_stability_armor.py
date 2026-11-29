@@ -169,6 +169,8 @@ def test_trust_region_and_circuit_breaker() -> None:
     for _ in range(60):
         result = breaker.check_step(2.0, 1.0)
         assert result["accept"] is True
+    assert breaker.mean.dtype == torch.float32
+    assert breaker.variance.dtype == torch.float32
     spike = breaker.check_step(50.0, 1.0)
     assert spike["accept"] is False
     assert "spike" in spike["reason"]
@@ -222,6 +224,8 @@ def test_vicreg_dormant_reviver_and_loss_gated_curriculum() -> None:
             break
     assert schedule["stage"] == 1
     assert schedule["cognitive_gate_scale"] == 0.35
+    assert curriculum.loss_ema is not None
+    assert curriculum.loss_ema.dtype == torch.float32
 
 
 class _FutureLeakingModel(nn.Module):
