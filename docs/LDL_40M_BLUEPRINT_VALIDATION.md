@@ -342,3 +342,44 @@ Do not claim any of the following until supported by a derivation and test cover
 - PR #51 and #52 remain isolated/open; PR #54 and #55 are documentation-only audit PRs. None is merged into main at the time of review.
 
 **Final decision:** Adopt the milestone order, but first resolve the parameter graph, format compatibility, tokenizer/EOS contract and four open training blockers. Promote the 40M model from blueprint to implementation only when each claimed invariant has a corresponding executable test. No architecture, tokenizer ID map, quantization format, or trainer behavior is silently replaced by this audit.
+
+
+## 15. Global module API, FP32 islands, and ablation semantics
+
+### 15.1 The forward(x, alpha=1.0) rule needs a precise scope
+
+Ordinary torch.nn.Linear.forward accepts the input tensor, not a quantization/curriculum coefficient named alpha. Requiring every linear-like object in the whole project to accept an undocumented alpha parameter would either force unnecessary wrappers around unrelated projections or produce inconsistent behavior.
+
+Define a dedicated projection protocol, for example:
+- trainable low-bit projection modules accept forward(x, *, alpha: float | Tensor = 1.0);
+- alpha=0 is the explicitly defined full-precision/master path;
+- alpha=1 is the explicitly defined quantized/deployment path;
+- intermediate alpha interpolation has one mathematically consistent forward definition and a separately documented backward/STE rule;
+- non-quantized utility layers (RMSNorm, embedding lookup, router gates, ALU, scalar control heads) do not pretend to implement a quantization alpha unless they actually use it.
+
+Every projection must be tested at alpha endpoints and intermediate values, including finite gradients, output dtype, state-dict key stability and packed-export parity. Do not implement a generic alpha argument that silently ignores its value.
+
+### 15.2 FP32-sensitive operations need executable dtype assertions
+
+The list of operations that must stay in FP32 should be implemented as explicit autocast-disabled numerical islands, not as comments in the blueprint. At minimum test:
+- RMSNorm variance/mean and reciprocal square root;
+- log-decay accumulation and exponential reconstruction;
+- Sinkhorn normalization, Sparsemax threshold selection and router load statistics;
+- triangular solves / chunkwise memory state transitions;
+- PonderNet survival/exit probabilities and KL;
+- Fisher statistics, natural-gradient denominators and optimizer state;
+- state ceilings, contradiction/energy calculations and ALU register arithmetic.
+
+The tests must run under CUDA FP16 and BF16 autocast when hardware is available, assert internal tensor dtypes at the operation boundary, check finite forward/backward values, and compare against FP32 reference outputs with operation-specific tolerances. CPU-only CI can test the guards and explicit casts, but it cannot certify accelerator autocast behavior.
+
+### 15.3 Ablation flags must preserve a defined checkpoint contract
+
+For every use_* switch, document whether OFF means:
+- bypass the module while retaining its parameters/state in the checkpoint;
+- instantiate a smaller graph with a different parameter count; or
+- replace the module with a defined baseline operation.
+
+Do not mix these modes under one ambiguous boolean. Record the full ablation config and module graph fingerprint in the checkpoint/export manifest. A checkpoint trained with one structural configuration must refuse to load under a structurally incompatible configuration unless there is an explicit, tested migration.
+
+For each flag, report total and active parameter deltas, executed FLOPs/latency, validation loss and task scores. A flag that changes no output or has no measured ablation effect is not a verified engineering control.
+
