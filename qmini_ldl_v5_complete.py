@@ -150,9 +150,13 @@ def quantize_5sym_group64(weight: torch.Tensor, group_size: int = 64):
     scale_codebook = torch.tensor(scale_values, device=w.device, dtype=torch.float32)
     raw_scale = torch.where(peak > 0, peak / 1.5, torch.ones_like(peak))
     bounded_scale = raw_scale.clamp(min=scale_values[0], max=scale_values[-1])
+    # peak/raw_scale has shape [out, groups, 1]. Compare one codebook
+    # candidate along the final axis; an extra singleton axis here silently
+    # creates a four-dimensional scale tensor and breaks both quantization
+    # and the Muon/Fisher group-scale consumers.
     scale_index = (
-        torch.log(bounded_scale).unsqueeze(-1)
-        - torch.log(scale_codebook).view(1, 1, 1, -1)
+        torch.log(bounded_scale)
+        - torch.log(scale_codebook).view(1, 1, -1)
     ).abs().argmin(dim=-1)
     scale = scale_codebook[scale_index].unsqueeze(-1)
 
@@ -1240,7 +1244,10 @@ class TrainableScratchpadALU(nn.Module):
         unary = op_target.eq(6)  # SQRT
         src2_ok = available.gather(-1, src2_target.unsqueeze(-1)).squeeze(-1)
         if bool((~src1_ok).any()) or bool((~(src2_ok | unary)).any()):
-            raise ValueError("ALU rule trace references an uninitialized source register.")
+            raise ValueError(
+                "ALU rule trace requires initialized registers; "
+                "found an uninitialized source register."
+            )
 
         losses = [
             F.cross_entropy(
@@ -1905,6 +1912,47 @@ def train_one_batch(
         raise ValueError(f"forward_kwargs cannot override core arguments: {sorted(conflict)}")
     model.train()
     optimizer.zero_grad(set_to_none=True)
+
+    # Do not execute a model whose parameters or optimizer moments are already
+    # non-finite. Such corruption can fail inside a downstream numerical guard
+    # (for example PonderNet) before the ordinary loss-based circuit breaker is
+    # reached. Recover from the last committed snapshot before the forward pass.
+    bad_parameters = [
+        name for name, parameter in model.named_parameters()
+        if not bool(torch.isfinite(parameter.detach()).all())
+    ]
+    bad_optimizer_state = False
+    for state in optimizer.state.values():
+        for value in state.values():
+            if torch.is_tensor(value) and (
+                value.is_floating_point() or value.is_complex()
+            ) and not bool(torch.isfinite(value).all()):
+                bad_optimizer_state = True
+                break
+        if bad_optimizer_state:
+            break
+    if bad_parameters or bad_optimizer_state:
+        if healer is None:
+            raise FloatingPointError(
+                "Non-finite model parameters or optimizer state detected before forward."
+            )
+        healer.rollback_unhealthy_update(model, optimizer)
+        optimizer.zero_grad(set_to_none=True)
+        metrics = {
+            "loss": float("nan"),
+            "ce_loss": float("nan"),
+            "grad_norm": float("inf"),
+            "updated": False,
+            "post_step_finite": False,
+            "rollback_reason": (
+                "non-finite parameters: " + ", ".join(bad_parameters)
+                if bad_parameters else "non-finite optimizer state"
+            ),
+        }
+        if return_states:
+            metrics["states"] = _detach_tree(extra.get("states"))
+        return metrics
+
     output = model(
         input_ids, targets=targets, eos_mask=eos_mask, n_loops=n_loops,
         ignore_index=ignore_index, **extra
