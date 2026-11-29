@@ -1270,3 +1270,29 @@ def test_alu_rule_trace_requires_valid_registers_and_four_targets():
         assert "four targets" in str(exc)
     else:
         raise AssertionError("Incomplete ALU action trace was accepted")
+
+
+
+def test_eos_resets_persistent_alu_registers_even_without_alu_execution():
+    model = QMiniLDLv5(
+        vocab_size=24, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    ).eval()
+    ids = torch.randint(0, 24, (1, 3))
+    registers = torch.zeros(1, 32, dtype=torch.float64)
+    valid = torch.zeros(1, 32, dtype=torch.bool)
+    registers[0, 0] = 13.0
+    valid[0, 0] = True
+    with torch.no_grad():
+        first = model(
+            ids, run_alu=True, alu_registers=registers, alu_valid=valid,
+            alu_command=(0, 0, 0, 1),
+        )
+        assert bool(first["states"]["alu_valid"][0, 1])
+        eos = torch.zeros(1, 1, dtype=torch.bool)
+        eos[:, 0] = True
+        reset = model(
+            ids[:, :1], states=first["states"], eos_mask=eos, run_alu=False,
+        )
+    assert not reset["states"]["alu_valid"].any()
+    assert torch.count_nonzero(reset["states"]["alu_registers"]) == 0
