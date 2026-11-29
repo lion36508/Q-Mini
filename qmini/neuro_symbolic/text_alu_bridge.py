@@ -25,7 +25,7 @@ DEFAULT_SQRT_PRECISION = 34
 # only when every group has a valid width; malformed forms are not consumed as
 # one number and remain visible as separate lexical fragments.
 _AMBIGUOUS_COMMA_DECIMAL_PATTERN = re.compile(
-    r"(?<![\\w.,])[+\\-−]?\\d{1,3},\\d{1,2}(?![\\d,])"
+    r"(?<![\w.,])[+\-−]?\d{1,3},\d{1,2}(?!\d|,\d)"
 )
 
 _NUMBER_PATTERN = re.compile(
@@ -33,15 +33,20 @@ _NUMBER_PATTERN = re.compile(
     r"(?P<sign>[+\-−]?)"
     r"(?P<mantissa>"
     r"(?:"
-    r"(?:\d{1,2}(?:,\d{2})*,\d{3})"
-    r"|(?:\d{1,3}(?:,\d{3})+)"
+    # Western thousands groups: 1,234,567
+    r"(?:\d{1,3}(?:,\d{3})+)"
+    # Indian thousands groups: 12,34,567
+    r"|(?:\d{1,2}(?:,\d{2})+,\d{3})"
+    # Ungrouped integer, optionally followed by a dot-decimal fraction.
     r"|(?:\d+)"
     r")"
     r"(?:\.\d+)?"
     r"|\.\d+"
     r")"
     r"(?P<exponent>[eE][+\-]?\d+)?"
-    r"(?![\w.])"
+    # Permit sentence punctuation, but never accept a partial number when
+    # more word, decimal or grouped-digit characters follow.
+    r"(?![\w]|\.\d|,\d)"
 )
 
 
@@ -324,7 +329,7 @@ class TextALUNumberBridge:
             normalized, _sign = _normalize_literal(match, prompt)
             value = _fraction_from_literal(normalized)
             index = len(occurrences)
-            left_start = max(0, match.start(), match.start() - self.context_chars)
+            left_start = max(0, match.start() - self.context_chars)
             right_end = min(len(prompt), match.end() + self.context_chars)
             occurrences.append(
                 ParsedNumber(
