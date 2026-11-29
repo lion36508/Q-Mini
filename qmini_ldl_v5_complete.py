@@ -1626,7 +1626,10 @@ class QMiniLDLv5(nn.Module):
                     lams.append(torch.ones_like(lambda_i))
                     count = len(loop_states)
                     break
-        if self.training and route_assignments:
+        has_routing_supervision = (
+            targets is None or bool(targets.ne(ignore_index).any())
+        )
+        if self.training and route_assignments and has_routing_supervision:
             self.router.update_sequence_load(torch.cat(route_assignments, dim=1))
         probs, ponder_kl = ponder_exit_distribution(torch.stack(lams, dim=0))
         if targets is not None:
