@@ -53,6 +53,7 @@ def sinkhorn_transport(
         or not isinstance(target_points, torch.Tensor)
         or source_points.ndim != 2
         or target_points.ndim != 2
+        or source_points.shape[1] < 1
         or source_points.shape[1] != target_points.shape[1]
         or source_points.shape[0] < 1
         or target_points.shape[0] < 1
@@ -81,7 +82,14 @@ def sinkhorn_transport(
         raise ValueError("Mass vectors must share point-cloud dtype and device.")
 
     cost = torch.cdist(source_points, target_points, p=2).square()
+    if not torch.isfinite(cost).all():
+        raise ValueError("Squared pairwise transport costs overflowed; rescale the point clouds.")
     log_kernel = -cost / regularization
+    if not torch.isfinite(log_kernel).all():
+        raise ValueError(
+            "Cost/regularization exceeds the dtype's dynamic range; use float64, "
+            "rescale point clouds, or increase regularization."
+        )
     log_a = torch.where(a > 0, a.log(), torch.full_like(a, -torch.inf))
     log_b = torch.where(b > 0, b.log(), torch.full_like(b, -torch.inf))
     log_u = torch.zeros_like(log_a)
