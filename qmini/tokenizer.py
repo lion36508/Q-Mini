@@ -55,7 +55,21 @@ def train_tokenizer(
         )
     )
 
-    def verify_source_snapshot(phase: str) -> None:
+    def stat_signature(path: Path) -> tuple[int, int, int, int, int]:
+        stat = path.stat()
+        return (
+            int(stat.st_dev), int(stat.st_ino), int(stat.st_size),
+            int(stat.st_mtime_ns), int(stat.st_ctime_ns),
+        )
+
+    try:
+        source_stat_snapshot = {
+            source_path: stat_signature(source_path) for source_path in paths
+        }
+    except OSError as exc:
+        raise RuntimeError("A dataset source disappeared after provenance capture.") from exc
+
+    def verify_source_snapshot(phase: str, *, full_hash: bool = False) -> None:
         current_paths = expand_data_paths(path_inputs)
         if current_paths != paths:
             raise RuntimeError(
@@ -67,27 +81,31 @@ def train_tokenizer(
             )
         for source_path, expected in zip(paths, source_files):
             try:
-                current_size = source_path.stat().st_size
-                current_digest = hashlib.sha256()
-                with source_path.open("rb") as source_handle:
-                    for chunk in iter(lambda: source_handle.read(8 * 1024 * 1024), b""):
-                        current_digest.update(chunk)
+                current_signature = stat_signature(source_path)
+                changed_metadata = current_signature != source_stat_snapshot[source_path]
+                if full_hash or changed_metadata:
+                    current_digest = hashlib.sha256()
+                    with source_path.open("rb") as source_handle:
+                        for chunk in iter(lambda: source_handle.read(8 * 1024 * 1024), b""):
+                            current_digest.update(chunk)
+                    if (
+                        current_signature[2] != expected.get("size_bytes")
+                        or current_digest.hexdigest() != expected.get("sha256")
+                    ):
+                        raise RuntimeError(
+                            f"Dataset source changed {phase}: {source_path.name}; "
+                            "tokenizer output was not published."
+                        )
+                    # A metadata-only touch with identical bytes is safe.
+                    source_stat_snapshot[source_path] = current_signature
             except OSError as exc:
                 raise RuntimeError(
                     f"Dataset source became unavailable {phase}: {source_path.name}"
                 ) from exc
-            if (
-                current_size != expected.get("size_bytes")
-                or current_digest.hexdigest() != expected.get("sha256")
-            ):
-                raise RuntimeError(
-                    f"Dataset source changed {phase}: {source_path.name}; "
-                    "tokenizer output was not published."
-                )
 
-    # Detect a provenance/iterator time-of-check-to-time-of-use race before
-    # training starts, then check again after the tokenizer has consumed its
-    # complete lazy two-pass document iterator.
+    # Check the file set/stat metadata before fitting and verify full content
+    # after the lazy iterator consumes the corpus. This avoids a redundant full
+    # corpus read on the unchanged-source path.
     verify_source_snapshot("after provenance capture and before tokenizer fitting")
 
     tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
@@ -108,7 +126,7 @@ def train_tokenizer(
         ),
         trainer,
     )
-    verify_source_snapshot("during tokenizer fitting")
+    verify_source_snapshot("during tokenizer fitting", full_hash=True)
 
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
