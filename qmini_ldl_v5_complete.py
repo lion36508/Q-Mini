@@ -112,17 +112,41 @@ def apply_rot2d(x: torch.Tensor, theta: torch.Tensor):
 
 @torch.no_grad()
 def quantize_5sym_group64(weight: torch.Tensor, group_size: int = 64):
-    """Zero-safe group quantization; returns dequantized weights, codes, scales."""
+    """Q5 group quantization with scales exactly representable by the LD6 codec."""
     if weight.ndim != 2:
         raise ValueError("weight must be a matrix.")
+    if not weight.is_floating_point():
+        raise TypeError("Q5 weights must use a floating-point tensor.")
+    if not torch.isfinite(weight).all():
+        raise ValueError("Q5 weights must be finite.")
     group_size = _positive_int(group_size, "group_size")
     out, width = weight.shape
+    if out < 1 or width < 1:
+        raise ValueError("Q5 weight matrices must have non-empty dimensions.")
     pad = (-width) % group_size
     w = F.pad(weight.detach().float(), (0, pad)) if pad else weight.detach().float()
     groups = w.reshape(out, -1, group_size)
     peak = groups.abs().amax(dim=-1, keepdim=True)
-    # All-zero groups use a finite scale and map exactly to the zero symbol.
-    scale = torch.where(peak > 0, peak / 1.5, torch.ones_like(peak))
+
+    # QMA6 stores one 6-bit log-dyadic scale per group. Project the training
+    # scale onto that exact 64-entry codebook BEFORE quantizing the weights,
+    # so the fake-quantized forward path and archive decoder use identical
+    # scales. This also enforces the codec range [2^-12, 14].
+    mantissas = (1.0, 1.25, 1.5, 1.75)
+    scale_values = tuple(
+        (2.0 ** exponent) * mantissa
+        for exponent in range(-12, 4)
+        for mantissa in mantissas
+    )
+    scale_codebook = torch.tensor(scale_values, device=w.device, dtype=torch.float32)
+    raw_scale = torch.where(peak > 0, peak / 1.5, torch.ones_like(peak))
+    bounded_scale = raw_scale.clamp(min=scale_values[0], max=scale_values[-1])
+    scale_index = (
+        torch.log(bounded_scale).unsqueeze(-1)
+        - torch.log(scale_codebook).view(1, 1, 1, -1)
+    ).abs().argmin(dim=-1)
+    scale = scale_codebook[scale_index].unsqueeze(-1)
+
     levels = torch.tensor(SYM5, device=w.device, dtype=torch.float32)
     boundaries = torch.tensor((-1.0, -0.25, 0.25, 1.0), device=w.device)
     codes = torch.bucketize((groups / scale).contiguous(), boundaries).to(torch.uint8)
