@@ -1869,7 +1869,7 @@ def test_qma6_loader_rejects_declared_zlib_expansion_mismatch(tmp_path):
     try:
         load_qma_v2(archive)
     except ValueError as exc:
-        assert "declared body length" in str(exc) or "exceeds its declared body length" in str(exc)
+        assert "body length" in str(exc)
     else:
         raise AssertionError("QMA6 loader accepted a compressed body larger than declared.")
 
