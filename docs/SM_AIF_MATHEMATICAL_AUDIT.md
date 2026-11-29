@@ -197,3 +197,10 @@ Not implemented or not yet validated:
 - proof of TC0 != NC1, assistant-quality superiority, or measured hardware energy savings.
 
 These omissions are explicit. Unit-tested mathematical primitives are not a substitute for a coherent, end-to-end theory or device benchmark.
+
+
+## 12. Follow-up adversarial input audit
+
+A second pass over the safety projection API found that the single-half-space entry point accepted an empty action vector even though the polyhedron projection correctly rejected a zero-dimensional action space. The half-space entry point now rejects empty actions consistently. Regression tests also cover non-finite normals and invalid epsilon values.
+
+This is a concrete API-contract defect, not a claim that the safety layer is complete. The affine projection remains a mathematical primitive; it is not a CLBF certificate and must not be used as a standalone safety guarantee for a physical or autonomous agent.
