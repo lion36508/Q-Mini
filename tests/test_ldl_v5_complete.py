@@ -1167,14 +1167,18 @@ def test_pondernet_early_exit_reduces_eval_loops_but_not_training_unroll():
     ).eval()
     with torch.no_grad():
         model.halt.weight.zero_()
-        model.halt.bias.fill_(20.0)
+        model.halt.bias.fill_(2.1972246)  # sigmoid ~= 0.9; residual mass ~= 0.1
     ids = torch.randint(0, 24, (2, 5))
     with torch.no_grad():
-        early = model(ids, early_exit=True, halt_threshold=0.99)
+        early = model(ids, early_exit=True, halt_threshold=0.89)
+        one_step = model(ids, early_exit=False, n_loops=1)
         full = model(ids, early_exit=False, n_loops=4)
     assert early["ponder_steps"] == 1
     assert len(early["states"]["router_loads"]) == 1
     assert early["ponder_probs"].shape[0] == 2
+    # The early-exit residual probability is assigned to the same terminal
+    # state, so its weighted mixture must equal the one-loop result.
+    assert torch.allclose(early["h_final"], one_step["h_final"], atol=1e-5, rtol=1e-5)
     assert torch.allclose(
         early["ponder_probs"].sum(dim=0),
         torch.ones_like(early["ponder_probs"][0]),
