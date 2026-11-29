@@ -537,8 +537,15 @@ class QMiniLDLv5(nn.Module):
             raise ValueError("d_model must be even.")
         self.vocab_size, self.d_model, self.max_loops = vocab_size, d_model, max_loops
         self.embedding = nn.Embedding(vocab_size, d_model)
+        self.embedding.weight._is_embedding = True
         self.memory = ZAME6Memory(d_model, n_banks, top_banks, n_slots, chunk_size)
+        self.mhc = ManifoldHyperConnection(d_model, streams=4, iterations=8)
         self.ffn = PyramidalDendriticSparseFFN(d_model, d_hidden)
+        self.router = CausalSinkhornRouter(d_model, n_experts=4, top_k=2)
+        self.experts = nn.ModuleList([
+            PyramidalDendriticSparseFFN(d_model, max(16, d_hidden // 2))
+            for _ in range(4)
+        ])
         self.port = PortHamiltonianField(d_model)
         self.loop_gate = nn.Linear(2 * d_model, d_model)
         self.halt = nn.Linear(d_model, 1)
@@ -558,17 +565,28 @@ class QMiniLDLv5(nn.Module):
         h = self.embedding(input_ids)
         mem, mem_state = self.memory(h, eos_mask=eos_mask,
                                      state=None if states is None else states.get("memory"))
-        anchor = h + mem
+        streams = (h + mem).unsqueeze(2).expand(-1, -1, 4, -1).contiguous()
+        anchor = self.mhc(streams).mean(dim=2)
         s = torch.zeros_like(anchor) if not self.training else 0.05 * torch.tanh(anchor)
         count = max(1, min(self.max_loops, int(n_loops or 2)))
-        loop_states, lams = [], []
+        loop_states, lams, route_assignments = [], [], []
         for _ in range(count):
-            proposal = self.ffn(s + anchor)
+            ffn_input = s + anchor
+            route_idx, route_weight = self.router(ffn_input)
+            route_assignments.append(route_idx.detach())
+            routed = torch.zeros_like(ffn_input)
+            for expert_id, expert in enumerate(self.experts):
+                selected = route_idx.eq(expert_id)
+                expert_weight = (route_weight * selected.to(route_weight.dtype)).sum(dim=-1, keepdim=True)
+                routed = routed + expert_weight * expert(ffn_input)
+            proposal = self.ffn(ffn_input) + routed
             proposal = self.port(s, proposal)
             dt = 0.05 + 0.90 * torch.sigmoid(self.loop_gate(torch.cat((s, anchor), dim=-1)).float())
             s = (1.0 - dt) * s + dt * proposal
             loop_states.append(s)
             lams.append(torch.sigmoid(self.halt(self.final_norm(s)).squeeze(-1).float()))
+        if self.training and route_assignments:
+            self.router.update_sequence_load(torch.cat(route_assignments, dim=1))
         probs, ponder_kl = ponder_exit_distribution(torch.stack(lams, dim=0))
         if targets is not None:
             n = probs.shape[0]
