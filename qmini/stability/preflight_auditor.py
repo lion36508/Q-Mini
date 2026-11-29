@@ -77,6 +77,11 @@ class PreFlightAuditor:
             raise ValueError("logits must have shape [B,T,V] matching input_ids.")
         if loss is not None and not isinstance(loss, torch.Tensor):
             raise TypeError("Output loss must be a tensor when supplied.")
+        if targets is not None and loss is None:
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.shape[-1]).float(),
+                targets.reshape(-1),
+            )
         return logits, loss, extras
 
     def _random_tokens(self, batch: int = 2, length: int | None = None) -> torch.Tensor:
