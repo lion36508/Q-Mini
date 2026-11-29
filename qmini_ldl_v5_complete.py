@@ -1484,6 +1484,7 @@ def train_one_batch(
     n_loops: Optional[int] = None,
     shield: Optional[FastTwoPassPCGradShield] = None,
     healer: Optional["AutoHealCircuitBreaker"] = None,
+    consolidator: Optional[Any] = None,
     max_grad_norm: float = 1.0,
     forward_kwargs: Optional[dict[str, Any]] = None,
     return_states: bool = False,
@@ -1513,6 +1514,8 @@ def train_one_batch(
         shield.backward(list(model.parameters()), output["ce_loss"], auxiliary)
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
     finite = bool(torch.isfinite(grad_norm))
+    if finite and consolidator is not None:
+        consolidator.accumulate_fisher(model)
     should_step = finite
     if healer is not None:
         should_step = healer.check_and_heal(
@@ -1543,6 +1546,7 @@ def train_stream(
     scheduler: Optional[Any] = None,
     shield: Optional[FastTwoPassPCGradShield] = None,
     healer: Optional[AutoHealCircuitBreaker] = None,
+    consolidator: Optional[Any] = None,
     max_grad_norm: float = 1.0,
     checkpoint_path: Optional[str | Path] = None,
     checkpoint_every: int = 100,
@@ -1578,6 +1582,7 @@ def train_stream(
                 checkpoint_path, model, optimizer, scheduler, healer,
                 step=step, metadata=checkpoint_metadata,
                 stream_states=stream_states if carry_states else None,
+                consolidator=consolidator,
             )
 
     try:
@@ -1610,8 +1615,9 @@ def train_stream(
 
             metrics = train_one_batch(
                 model, optimizer, input_ids, targets, eos_mask=eos_mask,
-                shield=shield, healer=healer, max_grad_norm=max_grad_norm,
-                forward_kwargs=extra_kwargs, return_states=carry_states,
+                shield=shield, healer=healer, consolidator=consolidator,
+                max_grad_norm=max_grad_norm, forward_kwargs=extra_kwargs,
+                return_states=carry_states,
             )
             if carry_states:
                 stream_states = metrics.pop("states")
@@ -1713,13 +1719,61 @@ class FisherSleepConsolidator:
     def __init__(self, model):
         self.fisher = {}
         self.residual = {}
-        for parameter in model.parameters():
+        self._name_by_id = {}
+        for name, parameter in model.named_parameters():
             if parameter.requires_grad:
-                self.fisher[id(parameter)] = torch.zeros_like(parameter, dtype=torch.float32)
-                self.residual[id(parameter)] = torch.zeros_like(parameter, dtype=torch.float32)
+                key = id(parameter)
+                self._name_by_id[key] = name
+                self.fisher[key] = torch.zeros_like(parameter, dtype=torch.float32)
+                self.residual[key] = torch.zeros_like(parameter, dtype=torch.float32)
+
+    def state_dict(self, model):
+        named = dict(model.named_parameters())
+        return {
+            "fisher": {
+                self._name_by_id[key]: value.detach().cpu().clone()
+                for key, value in self.fisher.items()
+            },
+            "residual": {
+                self._name_by_id[key]: value.detach().cpu().clone()
+                for key, value in self.residual.items()
+            },
+        }
+
+    def load_state_dict(self, model, state, strict=True):
+        named = dict(model.named_parameters())
+        fisher = state.get("fisher", {})
+        residual = state.get("residual", {})
+        expected = {name for name, parameter in named.items() if parameter.requires_grad}
+        received = set(fisher)
+        if strict and received != expected:
+            raise ValueError(
+                f"Fisher parameter names differ; missing={sorted(expected-received)}, "
+                f"extra={sorted(received-expected)}."
+            )
+        self.fisher.clear()
+        self.residual.clear()
+        self._name_by_id.clear()
+        for name, parameter in named.items():
+            if not parameter.requires_grad:
+                continue
+            if name not in fisher or name not in residual:
+                if strict:
+                    raise ValueError(f"Missing Fisher or residual tensor for {name}.")
+                continue
+            f_value = fisher[name].to(device=parameter.device, dtype=torch.float32)
+            r_value = residual[name].to(device=parameter.device, dtype=torch.float32)
+            if f_value.shape != parameter.shape or r_value.shape != parameter.shape:
+                raise ValueError(f"Fisher/residual shape mismatch for {name}.")
+            key = id(parameter)
+            self._name_by_id[key] = name
+            self.fisher[key] = f_value.clone()
+            self.residual[key] = r_value.clone()
 
     @torch.no_grad()
     def accumulate_fisher(self, model, decay=0.95):
+        if not 0.0 <= decay < 1.0:
+            raise ValueError("Fisher decay must be in [0, 1).")
         for parameter in model.parameters():
             if parameter.grad is not None and id(parameter) in self.fisher:
                 self.fisher[id(parameter)].mul_(decay).add_(
@@ -1732,9 +1786,18 @@ class FisherSleepConsolidator:
         key = id(parameter)
         if key not in self.fisher:
             raise ValueError("Parameter was not registered with this consolidator.")
-        scale = scale_per_elem.float().clamp_min(1e-8)
+        if lr_sleep < 0 or lambda_f <= 0:
+            raise ValueError("lr_sleep must be non-negative and lambda_f positive.")
+        scale = torch.as_tensor(
+            scale_per_elem, device=parameter.device, dtype=torch.float32
+        ).clamp_min(1e-8)
+        gradient = torch.as_tensor(
+            grad_new, device=parameter.device, dtype=torch.float32
+        )
+        if scale.shape != parameter.shape or gradient.shape != parameter.shape:
+            raise ValueError("Fisher sleep gradient and scale must match parameter shape.")
         residual = self.residual[key]
-        residual.add_(-lr_sleep * grad_new.float() / (self.fisher[key] + lambda_f))
+        residual.add_(-lr_sleep * gradient / (self.fisher[key] + lambda_f))
         commit = residual.abs() >= (0.25 * scale)
         if not bool(commit.any()):
             return 0
@@ -1895,6 +1958,7 @@ def save_ldl_checkpoint(
     step: int = 0,
     metadata: Optional[dict[str, Any]] = None,
     stream_states: Optional[dict[str, Any]] = None,
+    consolidator: Optional[Any] = None,
 ):
     """Atomically save all training state required for deterministic resumption."""
     if step < 0:
@@ -1909,6 +1973,7 @@ def save_ldl_checkpoint(
         "optimizer": None if optimizer is None else _cpu_tree(optimizer.state_dict()),
         "scheduler": None if scheduler is None else _cpu_tree(scheduler.state_dict()),
         "healer": None if healer is None else healer.state_dict(),
+        "fisher_sleep": None if consolidator is None else consolidator.state_dict(model),
         "metadata": copy.deepcopy(metadata or {}),
         "stream_states": _cpu_tree(stream_states),
         "rng": {
@@ -1947,6 +2012,7 @@ def load_ldl_checkpoint(
     optimizer: Optional[torch.optim.Optimizer] = None,
     scheduler: Optional[Any] = None,
     healer: Optional[AutoHealCircuitBreaker] = None,
+    consolidator: Optional[Any] = None,
     strict: bool = True,
     restore_rng: bool = True,
 ):
@@ -1983,6 +2049,10 @@ def load_ldl_checkpoint(
         if payload.get("healer") is None:
             raise ValueError("Checkpoint does not contain circuit-breaker state.")
         healer.load_state_dict(payload["healer"])
+    if consolidator is not None:
+        if payload.get("fisher_sleep") is None:
+            raise ValueError("Checkpoint does not contain Fisher sleep state.")
+        consolidator.load_state_dict(model, payload["fisher_sleep"], strict=strict)
 
     if restore_rng:
         rng = payload.get("rng")
