@@ -174,7 +174,7 @@ class _DefaultDeltaMemory(nn.Module):
         q = self._heads(apply_linear(self.query, self.norm(x), alpha)).float()
         k = self._heads(apply_linear(self.key, self.norm(x), alpha)).float()
         v = self._heads(apply_linear(self.value, self.norm(x), alpha)).float()
-        beta = 2.0 * torch.sigmoid(apply_linear(self.beta, self.norm(x), alpha).float())
+        beta = torch.sigmoid(apply_linear(self.beta, self.norm(x), alpha).float())
         if state is None:
             memory_state = torch.zeros(
                 batch, self.n_heads, self.head_dim, self.head_dim,
@@ -364,6 +364,7 @@ class QMiniLDL(nn.Module):
             for _ in range(cfg.l_coda)
         ])
         self.final_norm = make_norm(cfg.d_model, norm_cls, eps=cfg.rms_norm_eps)
+        self.dropout = nn.Dropout(cfg.dropout)
         self.lm_head = None  # output projection is tied to tok_emb.weight
         self.mtp_input = make_linear(2 * cfg.d_model, cfg.d_model, linear_cls)
         self.mtp_layers = nn.ModuleList([
@@ -374,7 +375,7 @@ class QMiniLDL(nn.Module):
 
     def _coda(self, hidden: torch.Tensor, alpha: object) -> torch.Tensor:
         for norm, layer in zip(self.coda_norms, self.coda_layers):
-            hidden = hidden + apply_linear(layer, F.silu(norm(hidden)), alpha)
+            hidden = hidden + self.dropout(apply_linear(layer, F.silu(norm(hidden)), alpha))
         return self.final_norm(hidden)
 
     def _logits(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -402,12 +403,23 @@ class QMiniLDL(nn.Module):
         core_probs = torch.softmax(logits.float(), dim=-1)
         if copy_probs.shape != core_probs.shape:
             raise ValueError("copy_probs must have the same shape as vocabulary probabilities.")
+        copy_probs = copy_probs.float()
+        if not bool(torch.isfinite(copy_probs).all()) or bool((copy_probs < 0).any()):
+            raise ValueError("copy_probs must contain only finite, non-negative probabilities.")
+        copy_mass = copy_probs.sum(dim=-1, keepdim=True)
+        if bool((copy_mass <= 0).any()):
+            raise ValueError("Each copy_probs row must have positive probability mass.")
+        copy_probs = copy_probs / copy_mass
         if gate.shape == logits.shape[:-1]:
             gate = gate.unsqueeze(-1)
         if gate.shape != (*logits.shape[:-1], 1):
             raise ValueError("copy gate must have shape [B,T] or [B,T,1].")
-        gate = gate.float().clamp(0.0, 1.0)
-        final_probs = (1.0 - gate) * core_probs + gate * copy_probs.float()
+        gate = gate.float()
+        if not bool(torch.isfinite(gate).all()):
+            raise ValueError("copy gate must contain only finite values.")
+        gate = gate.clamp(0.0, 1.0)
+        final_probs = (1.0 - gate) * core_probs + gate * copy_probs
+        final_probs = final_probs / final_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
         return torch.log(final_probs.clamp_min(1e-9)).to(logits.dtype)
 
     def _mtp_loss(
@@ -426,7 +438,7 @@ class QMiniLDL(nn.Module):
             mtp_hidden = mtp_hidden + F.silu(apply_linear(layer, mtp_hidden, alpha))
         mtp_logits = self._logits(self.final_norm(mtp_hidden))
         mtp_targets = targets[:, 2:]
-        flat_targets = mtp_targets.reshape(-1)
+        flat_targets = mtp_targets.reshape(-1).long()
         valid = flat_targets.ne(-100)
         if not bool(valid.any()):
             return mtp_logits.new_zeros((), dtype=torch.float32)
@@ -444,26 +456,51 @@ class QMiniLDL(nn.Module):
         alpha: object = 1.0,
         targets: torch.Tensor | None = None,
         n_loops: int | None = None,
+        states: list[Any] | None = None,
         detect_chaos: bool = False,
         return_diagnostics: bool = False,
     ) -> dict[str, Any]:
         if input_ids.ndim != 2 or input_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("input_ids must be an integer tensor shaped [B,T].")
+        if input_ids.shape[0] < 1:
+            raise ValueError("input batch must not be empty.")
         if input_ids.shape[1] < 1:
             raise ValueError("input sequence must not be empty.")
         if int(input_ids.min()) < 0 or int(input_ids.max()) >= self.config.vocab_size:
             raise ValueError("input_ids contains a token outside the configured vocabulary.")
-        if targets is not None and targets.shape != input_ids.shape:
-            raise ValueError("targets must have the same [B,T] shape as input_ids.")
+        targets_long = None
+        if targets is not None:
+            if targets.shape != input_ids.shape:
+                raise ValueError("targets must have the same [B,T] shape as input_ids.")
+            if targets.dtype not in (torch.int32, torch.int64):
+                raise TypeError("targets must use torch.int32 or torch.int64 token IDs.")
+            if targets.device != input_ids.device:
+                raise ValueError("targets and input_ids must be on the same device.")
+            targets_long = targets.long()
+            valid_targets = targets_long.ne(-100)
+            if bool(valid_targets.any()):
+                selected_targets = targets_long[valid_targets]
+                if int(selected_targets.min()) < 0 or int(selected_targets.max()) >= self.config.vocab_size:
+                    raise ValueError("targets contains a token outside the configured vocabulary; only -100 may be ignored.")
+        if states is not None and len(states) != len(self.core_blocks):
+            raise ValueError(
+                f"states must contain exactly {len(self.core_blocks)} core-memory entries."
+            )
 
         hidden = self.tok_emb(input_ids)
+        self.dropout = getattr(self, "dropout", nn.Dropout(self.config.dropout))
         for norm, layer in zip(self.prelude_norms, self.prelude_layers):
-            hidden = hidden + apply_linear(layer, F.silu(norm(hidden)), alpha)
+            hidden = hidden + self.dropout(apply_linear(layer, F.silu(norm(hidden)), alpha))
         anchor = hidden
         streams = self.stream_expand(hidden)
+        prior_memory_states: list[Any] = (
+            list(states) if states is not None else [None] * len(self.core_blocks)
+        )
         memory_states: list[Any] = []
-        for block in self.core_blocks:
-            streams, next_state = block(streams, alpha=alpha)
+        for block_index, block in enumerate(self.core_blocks):
+            streams, next_state = block(
+                streams, alpha=alpha, state=prior_memory_states[block_index]
+            )
             memory_states.append(next_state)
 
         # Feed the learned multi-stream collapse back into the latent anchor;
@@ -473,7 +510,10 @@ class QMiniLDL(nn.Module):
         silent = self.silent_loop(
             anchor,
             memory=[block.memory for block in self.core_blocks],
-            memory_states=memory_states,
+            # Only the cache from before this chunk is frozen for iterative reads.
+            # The just-computed end-of-chunk cache contains future positions and
+            # must not be re-queried for every token in the same chunk.
+            memory_states=prior_memory_states,
             alpha=alpha,
             n_loops=n_loops,
             detect_chaos=detect_chaos,
@@ -498,11 +538,12 @@ class QMiniLDL(nn.Module):
         total_loss = None
         if targets is not None:
             losses = []
-            valid_mask = targets.ne(-100)
+            assert targets_long is not None
+            valid_mask = targets_long.ne(-100)
             for loop_logits in per_loop_logits:
                 per_token = F.cross_entropy(
                     loop_logits.reshape(-1, self.config.vocab_size),
-                    targets.reshape(-1),
+                    targets_long.reshape(-1),
                     ignore_index=-100,
                     reduction="none",
                 ).reshape_as(targets)
@@ -529,6 +570,7 @@ class QMiniLDL(nn.Module):
         ]
         result: dict[str, Any] = {
             "logits": logits,
+            "states": memory_states,
             "loss": total_loss,
             "ce_loss": ce_loss if targets is not None else None,
             "mtp_loss": mtp_loss if targets is not None else None,
