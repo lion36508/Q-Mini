@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import torch
 import torch.nn as nn
+
+# The standalone reference module lives at repository root. Resolve it explicitly
+# because pytest may import this file as part of the tests package.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from qmini_ldl_v5_complete import (
     AutoHealCircuitBreaker,
