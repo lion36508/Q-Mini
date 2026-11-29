@@ -454,6 +454,27 @@ def test_causal_sinkhorn_router_prefix_independence_and_load_balance():
     assert not torch.isnan(old_bias).any()
 
 
+
+
+def test_causal_sinkhorn_router_stream_state_matches_full_sequence():
+    from qmini_ldl_v5_complete import CausalSinkhornRouter
+
+    torch.manual_seed(83)
+    router = CausalSinkhornRouter(
+        d_model=24, n_experts=4, top_k=2, rho=0.9, sinkhorn_iters=4
+    ).eval()
+    x = torch.randn(4, 11, 24)
+    idx_full, w_full, final_full = router(x, return_state=True)
+    idx_a, w_a, state_a = router(x[:, :6], return_state=True)
+    idx_b, w_b, state_b = router(
+        x[:, 6:], initial_load=state_a, return_state=True
+    )
+    assert torch.equal(idx_full, torch.cat((idx_a, idx_b), dim=1))
+    assert torch.allclose(w_full, torch.cat((w_a, w_b), dim=1), atol=1e-7)
+    assert torch.allclose(final_full, state_b, atol=1e-7)
+
+
+
 def test_causal_sinkhorn_router_stream_suffix_does_not_change_prefix():
     from qmini_ldl_v5_complete import CausalSinkhornRouter
 
