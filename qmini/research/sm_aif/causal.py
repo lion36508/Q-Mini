@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
+import math
 from typing import Mapping
 
 import torch
@@ -20,6 +21,7 @@ class FiniteCausalModel:
     cardinalities: tuple[int, ...]
     parents: tuple[tuple[int, ...], ...]
     conditional_tables: tuple[torch.Tensor, ...]
+    max_joint_states: int = 1_000_000
 
     def __post_init__(self) -> None:
         n = len(self.cardinalities)
@@ -27,9 +29,20 @@ class FiniteCausalModel:
             raise ValueError("A causal model requires matching non-empty node, parent and CPT lists.")
         if any(isinstance(c, bool) or not isinstance(c, int) or c < 1 for c in self.cardinalities):
             raise ValueError("Node cardinalities must be positive integers.")
+        if (
+            isinstance(self.max_joint_states, bool)
+            or not isinstance(self.max_joint_states, int)
+            or self.max_joint_states < 1
+        ):
+            raise ValueError("max_joint_states must be a positive integer.")
+        if math.prod(self.cardinalities) > self.max_joint_states:
+            raise ValueError(
+                f"Exact enumeration requires {math.prod(self.cardinalities)} states, "
+                f"exceeding max_joint_states={self.max_joint_states}."
+            )
         reference = self.conditional_tables[0]
-        if not isinstance(reference, torch.Tensor) or not reference.is_floating_point():
-            raise TypeError("CPTs must be floating-point tensors.")
+        if not isinstance(reference, torch.Tensor) or reference.dtype not in (torch.float32, torch.float64):
+            raise TypeError("CPTs must be float32/float64 tensors.")
         for node, (parents, table) in enumerate(zip(self.parents, self.conditional_tables)):
             if len(set(parents)) != len(parents):
                 raise ValueError(f"Node {node} has duplicate parents.")
@@ -39,8 +52,7 @@ class FiniteCausalModel:
             if not isinstance(table, torch.Tensor) or table.shape != expected:
                 raise ValueError(f"CPT for node {node} must have shape {expected}.")
             if (
-                not table.is_floating_point()
-                or table.dtype != reference.dtype
+                table.dtype != reference.dtype
                 or table.device != reference.device
                 or not torch.isfinite(table).all()
                 or bool((table < 0).any().detach().cpu())
@@ -56,6 +68,12 @@ class FiniteCausalModel:
 
     def joint(self, interventions: Mapping[int, int] | None = None) -> torch.Tensor:
         """Return the joint distribution after hard interventions do(X_i=x)."""
+        state_count = math.prod(self.cardinalities)
+        if state_count > self.max_joint_states:
+            raise ValueError(
+                f"Exact enumeration requires {state_count} states, "
+                f"exceeding max_joint_states={self.max_joint_states}."
+            )
         interventions = dict(interventions or {})
         for node, state in interventions.items():
             if isinstance(node, bool) or not isinstance(node, int) or not 0 <= node < self.num_nodes:
