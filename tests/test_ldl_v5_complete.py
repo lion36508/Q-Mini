@@ -1687,3 +1687,32 @@ def test_standalone_module_constructors_reject_invalid_dimensions_and_sparsity()
             pass
         else:
             raise AssertionError("Invalid standalone module configuration was accepted")
+
+
+
+def test_mhc_sheaf_workspace_and_hamiltonian_reject_bad_tensor_shapes():
+    from qmini_ldl_v5_complete import (
+        CellularSheafConsistency,
+        GlobalWorkspaceBridge,
+        ManifoldHyperConnection,
+        PortHamiltonianField,
+    )
+
+    modules = ManifoldHyperConnection(16)
+    sheaf = CellularSheafConsistency(16)
+    workspace = GlobalWorkspaceBridge(16)
+    field = PortHamiltonianField(16)
+    bad_calls = (
+        lambda: modules(torch.randn(2, 4, 3, 15)),
+        lambda: sheaf(torch.randn(2, 4, 3, 15)),
+        lambda: workspace([torch.randn(2, 4, 16), torch.randn(2, 5, 16)]),
+        lambda: workspace(torch.randn(2, 4, 16)),
+        lambda: field(torch.randn(2, 4, 15), torch.randn(2, 4, 16)),
+    )
+    for call in bad_calls:
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid module tensor shapes were accepted")
