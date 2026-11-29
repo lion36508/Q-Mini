@@ -1637,3 +1637,26 @@ def test_healer_rollback_snapshot_tracks_scheduler_updated_learning_rate():
     assert rejected["successful_updates"] == 0
     assert rejected["step"] == 1
     assert optimizer.param_groups[0]["lr"] == 0.0025
+
+
+
+def test_ponder_distribution_rejects_out_of_range_or_nonfinite_halting_probabilities():
+    from qmini_ldl_v5_complete import ponder_exit_distribution
+
+    valid = torch.tensor([[0.0, 1.0], [0.5, 0.5]])
+    probabilities, kl = ponder_exit_distribution(valid)
+    assert torch.isfinite(probabilities).all()
+    assert torch.isfinite(kl)
+    invalid_values = (
+        torch.tensor([[float("nan")], [0.5]]),
+        torch.tensor([[float("inf")], [0.5]]),
+        torch.tensor([[-0.01], [0.5]]),
+        torch.tensor([[1.01], [0.5]]),
+    )
+    for value in invalid_values:
+        try:
+            ponder_exit_distribution(value)
+        except ValueError as exc:
+            assert "halting probabilities" in str(exc)
+        else:
+            raise AssertionError("Invalid PonderNet probability was accepted")
