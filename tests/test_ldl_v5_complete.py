@@ -1384,3 +1384,88 @@ def test_qma6_loader_rejects_group_size_or_quantized_layer_mismatch(tmp_path):
             assert "quantized layer names/group sizes" in str(exc)
         else:
             raise AssertionError("QMA6 archive was loaded into incompatible quantized architecture")
+
+
+
+def test_alu_sqrt_is_unary_and_forced_commands_require_integer_ids():
+    from qmini_ldl_v5_complete import TrainableScratchpadALU
+
+    alu = TrainableScratchpadALU(12, n_slots=4)
+    hidden = torch.randn(1, 12)
+    registers = torch.zeros(1, 4, dtype=torch.float64)
+    valid = torch.zeros(1, 4, dtype=torch.bool)
+    registers[0, 0] = 81.0
+    valid[0, 0] = True
+    result = alu.step(
+        hidden, registers, valid, forced_cmd=(6, 0, 3, 2)
+    )
+    assert result["valid_result"].tolist() == [True]
+    assert float(result["value"][0]) == 9.0
+    assert bool(result["valid"][0, 2])
+    try:
+        alu.step(hidden, registers, valid, forced_cmd=(1.5, 0, 0, 1))
+    except ValueError as exc:
+        assert "must be integers" in str(exc)
+    else:
+        raise AssertionError("Floating-point forced command id was accepted")
+
+
+def test_alu_sqrt_rule_trace_does_not_require_second_register():
+    from qmini_ldl_v5_complete import TrainableScratchpadALU
+
+    alu = TrainableScratchpadALU(12, n_slots=4)
+    hidden = torch.randn(1, 12, requires_grad=True)
+    valid = torch.tensor([[True, False, False, False]])
+    trace = (
+        torch.tensor([6]),  # SQRT
+        torch.tensor([0]),
+        torch.tensor([3]),  # unused source for unary operation
+        torch.tensor([2]),
+    )
+    loss = alu.rule_trace_loss(hidden, valid, trace)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert alu.op.weight.grad is not None
+
+
+def test_alu_binary_rule_trace_rejects_uninitialized_second_source():
+    from qmini_ldl_v5_complete import TrainableScratchpadALU
+
+    alu = TrainableScratchpadALU(12, n_slots=4)
+    hidden = torch.randn(1, 12)
+    valid = torch.tensor([[True, False, False, False]])
+    trace = (
+        torch.tensor([0]),  # ADD
+        torch.tensor([0]),
+        torch.tensor([1]),
+        torch.tensor([2]),
+    )
+    try:
+        alu.rule_trace_loss(hidden, valid, trace)
+    except ValueError as exc:
+        assert "uninitialized source register" in str(exc)
+    else:
+        raise AssertionError("Binary ALU trace with invalid source was accepted")
+
+
+def test_grpo_rejects_nonfinite_rewards_and_probabilities():
+    from qmini_ldl_v5_complete import TrainableScratchpadALU
+
+    calls = (
+        lambda: TrainableScratchpadALU.grpo_loss(
+            torch.tensor([0.0, float("nan")]), torch.zeros(2), torch.ones(2)
+        ),
+        lambda: TrainableScratchpadALU.grpo_loss(
+            torch.zeros(2), torch.zeros(2), torch.tensor([1.0, float("inf")])
+        ),
+        lambda: TrainableScratchpadALU.grpo_loss(
+            torch.zeros(2), torch.zeros(2), torch.ones(2), clip=float("nan")
+        ),
+    )
+    for call in calls:
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Non-finite GRPO input was accepted")
