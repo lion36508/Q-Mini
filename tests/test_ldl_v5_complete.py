@@ -1034,3 +1034,39 @@ def test_circuit_breaker_snapshot_is_post_optimizer_commit():
                 assert torch.equal(current.cpu(), saved_value.cpu())
             else:
                 assert current == saved_value
+
+
+
+def test_train_step_collects_fisher_only_after_accepted_update():
+    from qmini_ldl_v5_complete import (
+        AutoHealCircuitBreaker,
+        FisherSleepConsolidator,
+        QMiniLDLv5,
+        train_one_batch,
+    )
+
+    model = QMiniLDLv5(
+        vocab_size=20, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    consolidator = FisherSleepConsolidator(model)
+    healer = AutoHealCircuitBreaker(
+        model, optimizer, z_thresh=-1e9, warmup=0, max_skips=1
+    )
+    ids = torch.randint(0, 20, (1, 4))
+    labels = torch.randint(0, 20, (1, 4))
+    skipped = train_one_batch(
+        model, optimizer, ids, labels,
+        healer=healer, consolidator=consolidator,
+    )
+    assert skipped["updated"] is False
+    assert all(torch.count_nonzero(value) == 0 for value in consolidator.fisher.values())
+
+    healer.z_thresh = 1e9
+    accepted = train_one_batch(
+        model, optimizer, ids, labels,
+        healer=healer, consolidator=consolidator,
+    )
+    assert accepted["updated"] is True
+    assert any(torch.count_nonzero(value) > 0 for value in consolidator.fisher.values())
