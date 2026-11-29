@@ -998,3 +998,39 @@ def test_checkpoint_restore_rng_false_preserves_current_random_stream(tmp_path):
     assert torch.equal(torch.rand(5), expected_torch)
     assert random.random() == expected_python
     assert float(np.random.random()) == expected_numpy
+
+
+
+def test_circuit_breaker_snapshot_is_post_optimizer_commit():
+    from qmini_ldl_v5_complete import AutoHealCircuitBreaker
+
+    torch.manual_seed(137)
+    model = nn.Linear(3, 2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.02)
+    healer = AutoHealCircuitBreaker(model, optimizer, warmup=0, max_skips=1)
+
+    (model(torch.ones(1, 3)).square().mean()).backward()
+    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0))
+    assert healer.check_and_heal(model, optimizer, 0.5, grad_norm)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    healer.commit_healthy_state(model, optimizer)
+    committed_model = {name: p.detach().clone() for name, p in model.named_parameters()}
+    committed_optimizer = optimizer.state_dict()
+
+    (model(torch.full((1, 3), 4.0)).sum()).backward()
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    assert healer.check_and_heal(model, optimizer, float("nan"), float("inf")) is False
+
+    for name, parameter in model.named_parameters():
+        assert torch.equal(parameter, committed_model[name])
+    for group, saved_group in zip(optimizer.param_groups, committed_optimizer["param_groups"]):
+        assert group["lr"] == saved_group["lr"] * 0.5
+    for parameter, saved_state in zip(model.parameters(), committed_optimizer["state"].values()):
+        for key, saved_value in saved_state.items():
+            current = optimizer.state[parameter][key]
+            if torch.is_tensor(saved_value):
+                assert torch.equal(current.cpu(), saved_value.cpu())
+            else:
+                assert current == saved_value
