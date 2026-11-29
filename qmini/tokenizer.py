@@ -42,7 +42,11 @@ def train_tokenizer(
             "validation_fraction must be greater than 0 and below 0.5; "
             "tokenizer fitting must exclude a non-empty validation holdout."
         )
-    paths = expand_data_paths(data_paths)
+    # Freeze the caller's path inputs and the exact source-file set for this run.
+    # The tokenizer library consumes a lazy iterator, so the original files must
+    # be revalidated immediately before and after that iterator is consumed.
+    path_inputs = list(data_paths)
+    paths = expand_data_paths(path_inputs)
     if not paths:
         raise FileNotFoundError("No supported dataset files were found.")
     source_files, source_provenance_sha256, sensitive_records_screened = (
@@ -50,6 +54,41 @@ def train_tokenizer(
             paths, metadata_path=source_metadata_path, release_mode=release_mode
         )
     )
+
+    def verify_source_snapshot(phase: str) -> None:
+        current_paths = expand_data_paths(path_inputs)
+        if current_paths != paths:
+            raise RuntimeError(
+                f"Dataset source file set changed {phase}; tokenizer output was not published."
+            )
+        if len(source_files) != len(paths):
+            raise RuntimeError(
+                f"Dataset source manifest changed {phase}; tokenizer output was not published."
+            )
+        for source_path, expected in zip(paths, source_files):
+            try:
+                current_size = source_path.stat().st_size
+                current_digest = hashlib.sha256()
+                with source_path.open("rb") as source_handle:
+                    for chunk in iter(lambda: source_handle.read(8 * 1024 * 1024), b""):
+                        current_digest.update(chunk)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Dataset source became unavailable {phase}: {source_path.name}"
+                ) from exc
+            if (
+                current_size != expected.get("size_bytes")
+                or current_digest.hexdigest() != expected.get("sha256")
+            ):
+                raise RuntimeError(
+                    f"Dataset source changed {phase}: {source_path.name}; "
+                    "tokenizer output was not published."
+                )
+
+    # Detect a provenance/iterator time-of-check-to-time-of-use race before
+    # training starts, then check again after the tokenizer has consumed its
+    # complete lazy two-pass document iterator.
+    verify_source_snapshot("after provenance capture and before tokenizer fitting")
 
     tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -69,6 +108,7 @@ def train_tokenizer(
         ),
         trainer,
     )
+    verify_source_snapshot("during tokenizer fitting")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
