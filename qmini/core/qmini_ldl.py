@@ -511,13 +511,14 @@ class QMiniLDL(nn.Module):
         # otherwise the core FFN/memory residual path would be computed but unused.
         anchor = anchor + self.stream_collapse(streams, alpha=alpha)
 
+        # Each provider currently returns only its final chunk state. Re-querying
+        # that state for every token would leak later writes into earlier positions.
+        # Causal memory reads are already present in streams/anchor; iterative
+        # re-query stays disabled until prefix-state snapshots are implemented.
         silent = self.silent_loop(
             anchor,
-            memory=[block.memory for block in self.core_blocks],
-            # Only the cache from before this chunk is frozen for iterative reads.
-            # The just-computed end-of-chunk cache contains future positions and
-            # must not be re-queried for every token in the same chunk.
-            memory_states=prior_memory_states,
+            memory=None,
+            memory_states=None,
             alpha=alpha,
             n_loops=n_loops,
             detect_chaos=detect_chaos,
