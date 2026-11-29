@@ -350,8 +350,10 @@ def test_routed_moe_is_token_causal_and_load_bias_uses_fraction_target() -> None
     with torch.inference_mode():
         original = moe(x)
         perturbed = moe(changed)
+    # Different GEMM batch shapes may change floating-point accumulation
+    # by a few ULPs; causal independence is checked with a tight tolerance.
     torch.testing.assert_close(
-        original[:, :6], perturbed[:, :6], atol=0.0, rtol=0.0
+        original[:, :6], perturbed[:, :6], atol=5e-7, rtol=5e-6
     )
 
     moe.update_load_bias(torch.full((4,), 0.25))
