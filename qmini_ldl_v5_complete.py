@@ -104,9 +104,12 @@ def quantize_5sym_group64(weight: torch.Tensor, group_size: int = 64):
 
 
 def pack_base5(codes: np.ndarray) -> bytes:
-    values = np.asarray(codes, dtype=np.uint8).reshape(-1)
-    if np.any(values > 4):
+    raw = np.asarray(codes).reshape(-1)
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError("5-symbol codes must be integers.")
+    if np.any(raw < 0) or np.any(raw > 4):
         raise ValueError("5-symbol codes must be in [0, 4].")
+    values = raw.astype(np.uint8, copy=False)
     pad = (-values.size) % 3
     if pad:
         values = np.pad(values, (0, pad), constant_values=2)
@@ -118,8 +121,9 @@ def unpack_base5_nodiv(data: bytes, n_elems: int) -> np.ndarray:
     if n_elems < 0:
         raise ValueError("n_elems must be non-negative.")
     b = np.frombuffer(data, dtype=np.uint8).astype(np.uint32)
-    if np.any(b > 124) or len(b) * 3 < n_elems:
-        raise ValueError("Invalid or truncated base-5 payload.")
+    expected_bytes = (n_elems + 2) // 3
+    if len(b) != expected_bytes or np.any(b > 124):
+        raise ValueError("Invalid or incorrectly sized base-5 payload.")
     q1 = (b * 205) >> 10
     c0 = b - 5 * q1
     c2 = (q1 * 205) >> 10
@@ -133,9 +137,12 @@ CSD_MANTISSA_LUT = (1.0, 1.25, 1.5, 1.75)
 
 
 def pack_6bit_scales(scales: np.ndarray) -> bytes:
-    values = np.asarray(scales, dtype=np.uint8).reshape(-1)
-    if np.any(values > 63):
+    raw = np.asarray(scales).reshape(-1)
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise ValueError("6-bit scale codes must be integers.")
+    if np.any(raw < 0) or np.any(raw > 63):
         raise ValueError("6-bit scale codes must be in [0, 63].")
+    values = raw.astype(np.uint8, copy=False)
     pad = (-values.size) % 4
     if pad:
         values = np.pad(values, (0, pad), constant_values=0)
@@ -148,11 +155,12 @@ def pack_6bit_scales(scales: np.ndarray) -> bytes:
 
 
 def unpack_6bit_scales(data: bytes, n_scales: int) -> np.ndarray:
-    if n_scales < 0 or len(data) % 3:
-        raise ValueError("Invalid 6-bit scale payload length.")
+    if n_scales < 0:
+        raise ValueError("n_scales must be non-negative.")
+    expected_bytes = ((n_scales + 3) // 4) * 3
+    if len(data) != expected_bytes:
+        raise ValueError("Invalid or incorrectly sized 6-bit scale payload.")
     raw = np.frombuffer(data, dtype=np.uint8)
-    if raw.size * 4 // 3 < n_scales:
-        raise ValueError("Truncated 6-bit scale payload.")
     triples = raw.reshape(-1, 3).astype(np.uint32)
     b0, b1, b2 = triples[:, 0], triples[:, 1], triples[:, 2]
     s0 = b0 >> 2
@@ -298,6 +306,8 @@ def load_qma_v2(path: str | Path):
         body = zlib.decompress(payload) if header["compressed"] else payload
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, struct.error, zlib.error) as exc:
         raise ValueError("Malformed QMA6 header or compressed payload.") from exc
+    if header.get("format") != "qmini-ldl-5sym-v2":
+        raise ValueError("Unsupported QMA6 archive format.")
     if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
         raise ValueError("QMA6 CRC32 checksum mismatch.")
 
@@ -325,7 +335,11 @@ def load_qma_v2(path: str | Path):
             n_scales = int(entry["n_scales"])
             if n_codes != out_dim * in_dim or n_scales != out_dim * groups_per_row:
                 raise ValueError(f"Q5 element count mismatch for {name}.")
+            expected_wb = (n_codes + 2) // 3
+            expected_sb = ((n_scales + 3) // 4) * 3
             wb_len, sb_len = int(entry["weight_byte_len"]), int(entry["scale_byte_len"])
+            if wb_len != expected_wb or sb_len != expected_sb:
+                raise ValueError(f"Q5 encoded byte count mismatch for {name}.")
             if wb_len < 0 or sb_len < 0 or cursor + wb_len + sb_len > len(body):
                 raise ValueError(f"Truncated Q5 tensor payload for {name}.")
             weight_blob = body[cursor:cursor + wb_len]
