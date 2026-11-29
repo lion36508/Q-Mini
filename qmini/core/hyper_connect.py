@@ -137,17 +137,20 @@ def project_birkhoff(
         log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
         log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
     matrix = torch.exp(log_m)
-    # A final row/column correction is deliberately not called exact: it
-    # reduces residual error while preserving differentiability.
-    row_error = (matrix.sum(dim=-1) - 1.0).abs().amax()
-    col_error = (matrix.sum(dim=-2) - 1.0).abs().amax()
-    if bool(torch.maximum(row_error, col_error) > max(tolerance, 1e-5)):
-        # Additional balancing for ill-conditioned but strictly positive logits.
-        for _ in range(64):
-            matrix = matrix / matrix.sum(dim=-1, keepdim=True).clamp_min(eps)
-            matrix = matrix / matrix.sum(dim=-2, keepdim=True).clamp_min(eps)
-        matrix = matrix.clamp_min(0.0)
-    return matrix
+    # Refine each [...]-indexed matrix independently. A single max() across
+    # batch/time would make one difficult future token decide whether every
+    # earlier token receives extra Sinkhorn iterations.
+    threshold = max(float(tolerance), 1e-5)
+    for _ in range(64):
+        row_error = (matrix.sum(dim=-1) - 1.0).abs().amax(dim=-1)
+        col_error = (matrix.sum(dim=-2) - 1.0).abs().amax(dim=-1)
+        needs_refine = torch.maximum(row_error, col_error) > threshold
+        if not bool(needs_refine.any()):
+            break
+        corrected = matrix / matrix.sum(dim=-1, keepdim=True).clamp_min(eps)
+        corrected = corrected / corrected.sum(dim=-2, keepdim=True).clamp_min(eps)
+        matrix = torch.where(needs_refine.unsqueeze(-1).unsqueeze(-1), corrected, matrix)
+    return matrix.clamp_min(0.0)
 
 
 class StreamExpand(nn.Module):
