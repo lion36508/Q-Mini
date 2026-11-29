@@ -33,6 +33,23 @@ def _positive_int(value, name):
     return int(value)
 
 
+def _validated_state_dict(state, template, device, name):
+    if not isinstance(state, Mapping):
+        raise ValueError(f"{name} state must be a mapping.")
+    required = set(template)
+    received = set(state)
+    if required != received:
+        missing, extra = sorted(required - received), sorted(received - required)
+        raise ValueError(f"{name} state keys differ; missing={missing}, extra={extra}.")
+    output = {}
+    for key, reference in template.items():
+        value = state[key]
+        if not torch.is_tensor(value) or value.shape != reference.shape:
+            raise ValueError(f"{name} state tensor shape/type mismatch for {key}.")
+        output[key] = value.to(device=device, dtype=reference.dtype).clone()
+    return output
+
+
 def safe_norm(x: torch.Tensor, dim=-1, keepdim=True, eps: float = 1e-6):
     xf = x.float()
     return torch.sqrt(xf.square().sum(dim=dim, keepdim=keepdim) + eps * eps)
@@ -636,9 +653,10 @@ class ZAME6Memory(nn.Module):
         if x.ndim != 3 or x.shape[-1] != self.d:
             raise ValueError("ZAME input must be [batch, sequence, d_model].")
         bsz, steps, _ = x.shape
-        st = self.init_state(bsz, x.device, x.dtype) if state is None else {
-            key: value.clone() for key, value in state.items()
-        }
+        template_state = self.init_state(bsz, x.device, x.dtype)
+        st = template_state if state is None else _validated_state_dict(
+            state, template_state, x.device, "ZAME6Memory"
+        )
         q_raw, k_raw, v_raw = self.qkv(x).chunk(3, dim=-1)
         q = safe_l2_normalize(q_raw)
         k = safe_l2_normalize(k_raw)
@@ -747,17 +765,26 @@ class CausalSinkhornRouter(nn.Module):
         if x.ndim != 3:
             raise ValueError("CausalSinkhornRouter expects [batch, time, d_model].")
         batch, steps, _ = x.shape
-        if eos_mask is not None and eos_mask.shape != (batch, steps):
-            raise ValueError("eos_mask must have shape [batch, time].")
+        if eos_mask is not None:
+            eos_mask = torch.as_tensor(eos_mask, device=x.device, dtype=torch.bool)
+            if eos_mask.shape != (batch, steps):
+                raise ValueError("eos_mask must have shape [batch, time].")
         base_load = self.ema_load.detach().float().view(1, -1).expand(batch, -1)
         if initial_load is None:
             running = base_load.clone()
         else:
-            running = initial_load.detach().float().clone()
+            running = torch.as_tensor(
+                initial_load, device=x.device, dtype=torch.float32
+            ).detach().clone()
             if running.shape == (self.n_experts,):
                 running = running.view(1, -1).expand(batch, -1).clone()
             if running.shape != (batch, self.n_experts):
                 raise ValueError("initial_load must have shape [batch, n_experts].")
+            if not torch.isfinite(running).all() or torch.any(running < 0):
+                raise ValueError("initial_load must contain finite non-negative values.")
+            if torch.any(running.sum(dim=-1) <= 0):
+                raise ValueError("Each initial_load row must have positive total mass.")
+            running = running / running.sum(dim=-1, keepdim=True)
         logits = self.proj(x).float()
         p0 = torch.softmax(logits / self.tau, dim=-1)
         balanced_steps = []
@@ -1162,9 +1189,10 @@ class InductionCopyCircuit(nn.Module):
         if x.ndim != 3 or x.shape[-1] != self.d_model:
             raise ValueError("InductionCopyCircuit input must be [batch, time, d_model].")
         batch, steps, _ = x.shape
-        st = self.init_state(batch, x.device) if state is None else {
-            key: value.clone() for key, value in state.items()
-        }
+        template_state = self.init_state(batch, x.device)
+        st = template_state if state is None else _validated_state_dict(
+            state, template_state, x.device, "InductionCopyCircuit"
+        )
         keys_now = safe_l2_normalize(self.key_proj(x)).float()
         values_now = self.value_proj(x).float()
         outputs = []
