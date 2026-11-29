@@ -1716,3 +1716,24 @@ def test_mhc_sheaf_workspace_and_hamiltonian_reject_bad_tensor_shapes():
             pass
         else:
             raise AssertionError("Invalid module tensor shapes were accepted")
+
+
+
+def test_workspace_and_dendritic_ffn_reject_invalid_stream_types_and_context():
+    from qmini_ldl_v5_complete import GlobalWorkspaceBridge, PyramidalDendriticSparseFFN
+
+    workspace = GlobalWorkspaceBridge(16)
+    ffn = PyramidalDendriticSparseFFN(16, 32)
+    calls = (
+        lambda: workspace([torch.randn(2, 4, 16), 5]),
+        lambda: ffn(torch.randn(2, 4, 16), context=torch.randn(2, 3, 16)),
+        lambda: ffn(torch.randn(2, 4, 15)),
+        lambda: PyramidalDendriticSparseFFN(16, 32, sparsity=float("nan")),
+    )
+    for call in calls:
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid workspace or dendritic FFN input was accepted")
