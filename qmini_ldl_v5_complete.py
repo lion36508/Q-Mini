@@ -458,17 +458,24 @@ class CellularSheafConsistency(nn.Module):
         eta = (0.45 / max_degree).view(*max_degree.shape, 1, 1)
 
         value = x
-        energy = torch.zeros(x.shape[:2], device=x.device, dtype=torch.float32)
-        for _ in range(self.n_steps):
-            mapped = torch.einsum("ed,btkd->btke", f_map, value)
+
+        def _energy(current):
+            mapped = torch.einsum("ed,btkd->btke", f_map, current)
             diff = mapped.unsqueeze(3) - mapped.unsqueeze(2)
-            energy = 0.5 * (
+            return 0.5 * (
                 adjacency * diff.square().sum(dim=-1)
-            ).sum(dim=(-2, -1))
+            ).sum(dim=(-2, -1)), diff
+
+        energy_before, _ = _energy(value)
+        for _ in range(self.n_steps):
+            _, diff = _energy(value)
             lap_mapped = (adjacency.unsqueeze(-1) * diff).sum(dim=3)
             lap_value = torch.einsum("ed,btke->btkd", f_map, lap_mapped)
             value = value - eta * lap_value
-        return value.to(streams.dtype), energy
+        energy_after, _ = _energy(value)
+        self.last_energy_before = energy_before.detach()
+        self.last_energy_after = energy_after.detach()
+        return value.to(streams.dtype), energy_after
 
 
 class PyramidalDendriticSparseFFN(nn.Module):
