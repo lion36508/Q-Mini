@@ -279,3 +279,52 @@ def test_integrated_alu_grpo_loss_is_trainable():
     result["loss"].backward()
     assert model.alu.op.weight.grad is not None
     assert model.alu.op.weight.grad.abs().sum() > 0
+
+
+
+def test_qma6_archive_roundtrip_bit_budget_and_crc(tmp_path):
+    import numpy as np
+    from qmini_ldl_v5_complete import (
+        GroupLiquidLinear,
+        load_qma_into_model,
+        load_qma_v2,
+        pack_6bit_scales,
+        save_qma_v2,
+        unpack_6bit_scales,
+    )
+
+    scale_codes = np.arange(64, dtype=np.uint8)
+    assert np.array_equal(
+        unpack_6bit_scales(pack_6bit_scales(scale_codes), 64), scale_codes
+    )
+    torch.manual_seed(101)
+    model = nn.Sequential(
+        GroupLiquidLinear(64, 64, bias=True),
+        nn.Linear(64, 4, bias=True),
+    )
+    archive = tmp_path / "reference.qma"
+    stats = save_qma_v2(
+        archive, model, config={"name": "ldl-v5-test"}, tokenizer_bytes=b"tok-bytes"
+    )
+    assert stats["q5_params"] == model[0].weight.numel()
+    assert stats["q5_bits_per_param"] <= 2.85
+    header, state, tokenizer = load_qma_v2(archive)
+    assert header["format"] == "qmini-ldl-5sym-v2"
+    assert tokenizer == b"tok-bytes"
+    assert set(state) == set(model.state_dict())
+    assert state["0.weight"].shape == model[0].weight.shape
+    clone = nn.Sequential(
+        GroupLiquidLinear(64, 64, bias=True),
+        nn.Linear(64, 4, bias=True),
+    )
+    load_qma_into_model(clone, archive)
+    assert torch.isfinite(clone[0].weight).all()
+    corrupted = bytearray(archive.read_bytes())
+    corrupted[-1] ^= 0x80
+    archive.write_bytes(corrupted)
+    try:
+        load_qma_v2(archive)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("QMA6 corruption was not detected")
