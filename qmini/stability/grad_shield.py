@@ -177,8 +177,8 @@ class LossSpikeCircuitBreaker:
         self.warmup_steps = int(warmup_steps)
         self.max_consec_skips = int(max_consec_skips)
         self.lr_backoff = float(lr_backoff)
-        self.mean = 0.0
-        self.variance = 0.0
+        self.mean = torch.zeros((), dtype=torch.float32)
+        self.variance = torch.zeros((), dtype=torch.float32)
         self.healthy_steps = 0
         self.consec_skips = 0
         self.needs_restore = False
@@ -187,11 +187,11 @@ class LossSpikeCircuitBreaker:
 
     @property
     def mu_L(self) -> float:
-        return self.mean
+        return float(self.mean.item())
 
     @property
     def var_L(self) -> float:
-        return self.variance
+        return float(self.variance.item())
 
     def check_step(
         self,
@@ -208,7 +208,10 @@ class LossSpikeCircuitBreaker:
         elif not math.isfinite(grad):
             reject, reason = True, "non_finite_grad_norm"
         elif self.healthy_steps > 0 and self.healthy_steps >= self.warmup_steps:
-            z_score = (loss - self.mean) / math.sqrt(self.variance + 1e-6)
+            loss_tensor = torch.tensor(loss, dtype=torch.float32)
+            z_score = float(
+                ((loss_tensor - self.mean) / torch.sqrt(self.variance + 1e-6)).item()
+            )
             if z_score > self.z_thresh:
                 reject, reason = True, f"loss_spike_z={z_score:.3f}"
 
@@ -225,17 +228,19 @@ class LossSpikeCircuitBreaker:
             }
 
         # Exponential mean/variance update from a known-healthy scalar.
+        loss_tensor = torch.tensor(loss, dtype=torch.float32)
         if self.healthy_steps == 0:
-            self.mean = loss
-            self.variance = 0.0
+            self.mean.copy_(loss_tensor)
+            self.variance.zero_()
         else:
-            delta = loss - self.mean
+            delta = loss_tensor - self.mean
             next_mean = self.mean + (1.0 - self.ema_decay) * delta
-            self.variance = (
+            next_variance = (
                 self.ema_decay * self.variance
-                + (1.0 - self.ema_decay) * delta * (loss - next_mean)
+                + (1.0 - self.ema_decay) * delta * (loss_tensor - next_mean)
             )
-            self.mean = next_mean
+            self.mean.copy_(next_mean)
+            self.variance.copy_(next_variance.clamp_min(0.0))
         self.healthy_steps += 1
         self.consec_skips = 0
         self.needs_restore = False
