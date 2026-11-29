@@ -1518,12 +1518,19 @@ class QMiniLDLv5(nn.Module):
                 early_exit=False, halt_threshold=0.99):
         if input_ids.ndim != 2 or input_ids.shape[0] < 1 or input_ids.shape[1] < 1:
             raise ValueError("input_ids must have non-empty shape [batch, sequence].")
+        if input_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("input_ids must use an integer tensor dtype.")
+        if bool((input_ids < 0).any()) or bool((input_ids >= self.vocab_size).any()):
+            raise ValueError("input_ids contain token ids outside the configured vocabulary.")
         if states is not None and not isinstance(states, Mapping):
             raise ValueError("states must be a mapping of named recurrent states.")
         if targets is not None:
             targets = torch.as_tensor(targets, device=input_ids.device, dtype=torch.long)
             if targets.shape != input_ids.shape:
                 raise ValueError("targets must have the same [batch, sequence] shape as input_ids.")
+            target_mask = targets.ne(ignore_index)
+            if bool((targets[target_mask] < 0).any()) or bool((targets[target_mask] >= self.vocab_size).any()):
+                raise ValueError("targets contain ids outside the configured vocabulary.")
         if eos_mask is not None:
             eos_mask = torch.as_tensor(eos_mask, device=input_ids.device, dtype=torch.bool)
             if eos_mask.shape != input_ids.shape:
@@ -1532,6 +1539,8 @@ class QMiniLDLv5(nn.Module):
             n_loops = _positive_int(n_loops, "n_loops")
         if not math.isfinite(float(halt_threshold)) or not 0.0 < halt_threshold <= 1.0:
             raise ValueError("halt_threshold must be finite and in (0, 1].")
+        if not isinstance(early_exit, bool):
+            raise ValueError("early_exit must be a boolean.")
         h = self.embedding(input_ids)
         if input_embedding_perturbation is not None:
             if input_embedding_perturbation.shape != h.shape:
@@ -1561,6 +1570,8 @@ class QMiniLDLv5(nn.Module):
             input_ids.shape, device=input_ids.device, dtype=torch.float32
         )
         previous_router_loads = states.get("router_loads") if states is not None else None
+        if previous_router_loads is not None and not isinstance(previous_router_loads, (tuple, list)):
+            raise ValueError("router_loads state must be a per-loop list or tuple.")
         next_router_loads = []
         for loop_index in range(count):
             workspace_state, workspace_weights = self.workspace([s, anchor, mem + copy_out])
