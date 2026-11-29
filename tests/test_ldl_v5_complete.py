@@ -166,3 +166,28 @@ def test_fisher_sleep_protects_high_fisher_parameters():
     assert changed > 0
     assert torch.equal(parameter[:2], before[:2])
     assert (parameter[2:] != before[2:]).any()
+
+
+def test_actual_one_batch_training_step_updates_model():
+    from qmini_ldl_v5_complete import (
+        FastTwoPassPCGradShield,
+        Muon5Sym,
+        train_one_batch,
+    )
+
+    torch.manual_seed(23)
+    model = QMiniLDLv5(
+        vocab_size=48, d_model=32, d_hidden=64, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=3,
+    )
+    optimizer = Muon5Sym(model.parameters(), lr=1e-3, max_rel_step=0.05)
+    ids = torch.randint(0, 48, (1, 6))
+    labels = torch.randint(0, 48, (1, 6))
+    before = model.embedding.weight.detach().clone()
+    result = train_one_batch(
+        model, optimizer, ids, labels,
+        shield=FastTwoPassPCGradShield(max_aux_ratio=0.35),
+    )
+    assert result["updated"] is True
+    assert torch.isfinite(torch.tensor(result["loss"]))
+    assert not torch.equal(before, model.embedding.weight.detach())
