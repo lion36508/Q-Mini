@@ -1875,6 +1875,7 @@ def train_one_batch(
     targets: torch.Tensor,
     eos_mask: Optional[torch.Tensor] = None,
     n_loops: Optional[int] = None,
+    ignore_index: int = -100,
     shield: Optional[FastTwoPassPCGradShield] = None,
     healer: Optional["AutoHealCircuitBreaker"] = None,
     consolidator: Optional[Any] = None,
@@ -1893,14 +1894,15 @@ def train_one_batch(
     if not math.isfinite(float(max_grad_norm)) or max_grad_norm <= 0:
         raise ValueError("max_grad_norm must be finite and positive.")
     extra = dict(forward_kwargs or {})
-    reserved = {"input_ids", "targets", "eos_mask", "n_loops"}
+    reserved = {"input_ids", "targets", "eos_mask", "n_loops", "ignore_index"}
     conflict = reserved.intersection(extra)
     if conflict:
         raise ValueError(f"forward_kwargs cannot override core arguments: {sorted(conflict)}")
     model.train()
     optimizer.zero_grad(set_to_none=True)
     output = model(
-        input_ids, targets=targets, eos_mask=eos_mask, n_loops=n_loops, **extra
+        input_ids, targets=targets, eos_mask=eos_mask, n_loops=n_loops,
+        ignore_index=ignore_index, **extra
     )
     auxiliary = output["loss"] - output["ce_loss"]
     if shield is None:
@@ -1909,8 +1911,14 @@ def train_one_batch(
         shield.backward(list(model.parameters()), output["ce_loss"], auxiliary)
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
     finite = bool(torch.isfinite(grad_norm))
-    should_step = finite
-    if healer is not None:
+    target_tensor = torch.as_tensor(targets)
+    has_language_signal = bool(target_tensor.ne(ignore_index).any())
+    has_alu_signal = (
+        extra.get("alu_targets") is not None or extra.get("alu_rewards") is not None
+    )
+    has_supervision = has_language_signal or has_alu_signal
+    should_step = finite and has_supervision
+    if healer is not None and has_supervision:
         should_step = healer.check_and_heal(
             model, optimizer, float(output["loss"].detach()), float(grad_norm.detach())
         )
@@ -1949,6 +1957,7 @@ def train_stream(
     consolidator: Optional[Any] = None,
     max_grad_norm: float = 1.0,
     n_loops: Optional[int] = None,
+    ignore_index: int = -100,
     checkpoint_path: Optional[str | Path] = None,
     checkpoint_every: int = 100,
     checkpoint_metadata: Optional[dict[str, Any]] = None,
@@ -2021,6 +2030,7 @@ def train_stream(
             metrics = train_one_batch(
                 model, optimizer, input_ids, targets, eos_mask=eos_mask,
                 n_loops=n_loops,
+                ignore_index=ignore_index,
                 shield=shield, healer=healer, consolidator=consolidator,
                 max_grad_norm=max_grad_norm, forward_kwargs=extra_kwargs,
                 return_states=carry_states,
