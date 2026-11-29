@@ -61,6 +61,8 @@ class QMiniLDLConfig:
     rms_norm_eps: float = 1e-5
 
     def validate(self) -> None:
+        if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or self.top_k < 1:
+            raise ValueError("top_k must be a positive integer.")
         integer_fields = (
             "vocab_size", "d_model", "n_heads", "n_streams",
             "l_prelude", "l_core", "l_coda", "d_shared", "d_expert",
@@ -78,6 +80,9 @@ class QMiniLDLConfig:
             raise ValueError("top_k must be in [1, n_routed].")
         if not self.n_routed and self.top_k < 1:
             raise ValueError("top_k must be positive.")
+        scalar_values = (self.ffn_sparsity, self.dropout, self.mtp_loss_weight, self.rms_norm_eps)
+        if not all(math.isfinite(float(value)) for value in scalar_values):
+            raise ValueError("Floating-point config values must be finite.")
         if not 0.0 <= self.ffn_sparsity < 1.0:
             raise ValueError("ffn_sparsity must be in [0,1).")
         if not 0.0 <= self.dropout < 1.0:
@@ -488,7 +493,6 @@ class QMiniLDL(nn.Module):
             )
 
         hidden = self.tok_emb(input_ids)
-        self.dropout = getattr(self, "dropout", nn.Dropout(self.config.dropout))
         for norm, layer in zip(self.prelude_norms, self.prelude_layers):
             hidden = hidden + self.dropout(apply_linear(layer, F.silu(norm(hidden)), alpha))
         anchor = hidden
