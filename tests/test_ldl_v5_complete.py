@@ -1866,3 +1866,37 @@ def test_qma6_loader_rejects_oversized_header_before_json_parse(tmp_path):
         assert "header length" in str(exc)
     else:
         raise AssertionError("QMA6 loader accepted an oversized header.")
+
+
+
+def test_model_rejects_invalid_token_ids_targets_and_router_state_container():
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    valid_ids = torch.randint(0, 16, (1, 3))
+    bad_calls = (
+        lambda: model(torch.tensor([[0.0, 1.0, 2.0]])),
+        lambda: model(torch.tensor([[-1, 1, 2]], dtype=torch.long)),
+        lambda: model(torch.tensor([[0, 1, 16]], dtype=torch.long)),
+        lambda: model(valid_ids, targets=torch.tensor([[0, -1, 2]])),
+        lambda: model(valid_ids, states={"router_loads": {"bad": "state"}}),
+    )
+    for call in bad_calls:
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid model input or recurrent state was accepted")
+
+
+def test_model_accepts_ignore_index_targets_outside_vocabulary():
+    model = QMiniLDLv5(
+        vocab_size=16, d_model=16, d_hidden=32, n_banks=2,
+        top_banks=1, n_slots=4, max_loops=1, chunk_size=2,
+    )
+    ids = torch.randint(0, 16, (1, 4))
+    targets = torch.tensor([[2, -100, 4, -100]])
+    result = model(ids, targets=targets)
+    assert torch.isfinite(result["loss"])
