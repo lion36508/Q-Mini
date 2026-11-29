@@ -129,6 +129,7 @@ class GroupLiquidLinear(nn.Linear):
     def __init__(self, in_features, out_features, bias=True, group_size=64):
         super().__init__(in_features, out_features, bias=bias)
         self.group_size = group_size
+        self.weight._is_5sym = True
 
     def forward(self, x):
         q, _, _ = quantize_5sym_group64(self.weight, self.group_size)
@@ -662,11 +663,18 @@ class Muon5Sym(torch.optim.Optimizer):
                     buf.mul_(group["momentum"]).add_(g)
                     direction = self._orthogonalize(g + group["momentum"] * buf)
                     delta = lr * math.sqrt(max(1.0, p.shape[0] / p.shape[1])) * direction
+                    # Include decoupled decay inside the same trust-region budget.
+                    if wd:
+                        delta = delta + (lr * wd) * p.float()
                     ref = p.float().norm().clamp_min(1e-2)
                     max_delta = group["max_rel_step"] * ref
                     delta = delta * (max_delta / delta.norm().clamp_min(1e-12)).clamp(max=1.0)
-                    if wd:
-                        p.mul_(1.0 - lr * wd)
+                    # A 5-symbol parameter cannot leap across several codebook
+                    # cells in one optimizer update.
+                    if getattr(p, "_is_5sym", False):
+                        _, _, group_scale = quantize_5sym_group64(p, group_size=64)
+                        elem_scale = group_scale.expand(-1, -1, 64).reshape(p.shape[0], -1)[:, :p.shape[1]]
+                        delta = torch.maximum(torch.minimum(delta, 0.24 * elem_scale), -0.24 * elem_scale)
                     p.add_(-delta.to(p.dtype))
                 else:
                     if "step" not in st:
@@ -683,6 +691,50 @@ class Muon5Sym(torch.optim.Optimizer):
                         p.mul_(1.0 - lr * wd)
                     p.add_((-lr * mh / (vh.sqrt() + group["eps"])).to(p.dtype))
         return loss
+
+
+class FisherSleepConsolidator:
+    """Fisher-weighted residual consolidation with unbiased adjacent-level rounding."""
+    def __init__(self, model):
+        self.fisher = {}
+        self.residual = {}
+        for parameter in model.parameters():
+            if parameter.requires_grad:
+                self.fisher[id(parameter)] = torch.zeros_like(parameter, dtype=torch.float32)
+                self.residual[id(parameter)] = torch.zeros_like(parameter, dtype=torch.float32)
+
+    @torch.no_grad()
+    def accumulate_fisher(self, model, decay=0.95):
+        for parameter in model.parameters():
+            if parameter.grad is not None and id(parameter) in self.fisher:
+                self.fisher[id(parameter)].mul_(decay).add_(
+                    parameter.grad.detach().float().square(), alpha=1.0 - decay
+                )
+
+    @torch.no_grad()
+    def sleep_step(self, parameter, grad_new, scale_per_elem, lr_sleep=1e-2,
+                   lambda_f=1e-3, generator=None):
+        key = id(parameter)
+        if key not in self.fisher:
+            raise ValueError("Parameter was not registered with this consolidator.")
+        scale = scale_per_elem.float().clamp_min(1e-8)
+        residual = self.residual[key]
+        residual.add_(-lr_sleep * grad_new.float() / (self.fisher[key] + lambda_f))
+        commit = residual.abs() >= (0.25 * scale)
+        if not bool(commit.any()):
+            return 0
+        target = ((parameter.float() + residual) / scale).clamp(-1.5, 1.5)
+        levels = torch.tensor(SYM5, device=parameter.device, dtype=torch.float32)
+        hi_idx = torch.searchsorted(levels, target.contiguous()).clamp(1, 4)
+        lo_idx = hi_idx - 1
+        lo, hi = levels[lo_idx], levels[hi_idx]
+        p_hi = ((target - lo) / (hi - lo).clamp_min(1e-8)).clamp(0, 1)
+        rnd = torch.rand(target.shape, device=target.device, generator=generator)
+        quantized = torch.where(rnd < p_hi, hi, lo) * scale
+        updated = torch.where(commit, quantized, parameter.float())
+        residual.copy_(torch.where(commit, parameter.float() + residual - updated, residual))
+        parameter.copy_(updated.to(parameter.dtype))
+        return int(commit.sum().item())
 
 
 class FastTwoPassPCGradShield:
@@ -888,9 +940,12 @@ def run_self_tests():
     hid = torch.randn(2, 16, requires_grad=True)
     regs = torch.zeros(2, 4, dtype=torch.float64); valid = torch.zeros(2, 4, dtype=torch.bool)
     regs[:, 0], regs[:, 1], valid[:, 0], valid[:, 1] = 3.0, 5.0, True, True
-    step = alu.step(hid, regs, valid, forced_cmd=(2, 0, 1, 2))
-    assert torch.all(step["valid_result"]) and torch.all(step["value"] == 15.0)
-    (-step["log_prob"].mean()).backward()
+    forced = alu.step(hid, regs, valid, forced_cmd=(2, 0, 1, 2))
+    assert torch.all(forced["valid_result"]) and torch.all(forced["value"] == 15.0)
+    selected = alu.step(hid, regs, valid, sample=False)
+    grpo = alu.grpo_loss(selected["log_prob"], selected["log_prob"].detach() + 0.1,
+                         torch.tensor([1.0, 0.0]))
+    (-selected["log_prob"].mean() + grpo).backward()
     assert alu.op.weight.grad is not None and alu.op.weight.grad.abs().sum() > 0
 
     # 10. Optimizer rollback restores momentum/state as well as parameters and backs off LR.
