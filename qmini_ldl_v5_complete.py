@@ -8,7 +8,11 @@ iteration boundary and deliberately does not change the recurrence order.
 from __future__ import annotations
 
 import copy
+import json
 import math
+import struct
+import zlib
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
@@ -122,6 +126,265 @@ def unpack_base5_nodiv(data: bytes, n_elems: int) -> np.ndarray:
     c1 = q1 - 5 * c2
     decoded = np.stack((c0, c1, c2), axis=-1).reshape(-1)
     return decoded[:n_elems].astype(np.uint8)
+
+
+
+CSD_MANTISSA_LUT = (1.0, 1.25, 1.5, 1.75)
+
+
+def pack_6bit_scales(scales: np.ndarray) -> bytes:
+    values = np.asarray(scales, dtype=np.uint8).reshape(-1)
+    if np.any(values > 63):
+        raise ValueError("6-bit scale codes must be in [0, 63].")
+    pad = (-values.size) % 4
+    if pad:
+        values = np.pad(values, (0, pad), constant_values=0)
+    q = values.reshape(-1, 4).astype(np.uint16)
+    s0, s1, s2, s3 = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    b0 = (s0 << 2) | (s1 >> 4)
+    b1 = ((s1 & 0x0F) << 4) | (s2 >> 2)
+    b2 = ((s2 & 0x03) << 6) | s3
+    return np.stack((b0, b1, b2), axis=-1).astype(np.uint8).tobytes()
+
+
+def unpack_6bit_scales(data: bytes, n_scales: int) -> np.ndarray:
+    if n_scales < 0 or len(data) % 3:
+        raise ValueError("Invalid 6-bit scale payload length.")
+    raw = np.frombuffer(data, dtype=np.uint8)
+    if raw.size * 4 // 3 < n_scales:
+        raise ValueError("Truncated 6-bit scale payload.")
+    triples = raw.reshape(-1, 3).astype(np.uint32)
+    b0, b1, b2 = triples[:, 0], triples[:, 1], triples[:, 2]
+    s0 = b0 >> 2
+    s1 = ((b0 & 0x03) << 4) | (b1 >> 4)
+    s2 = ((b1 & 0x0F) << 2) | (b2 >> 6)
+    s3 = b2 & 0x3F
+    decoded = np.stack((s0, s1, s2, s3), axis=-1).reshape(-1)
+    return decoded[:n_scales].astype(np.uint8)
+
+
+def _encode_scales_6bit(scale: torch.Tensor) -> np.ndarray:
+    """Nearest log-domain member of the 64-value CSD dyadic scale codebook."""
+    exp = torch.arange(-12, 4, device=scale.device, dtype=torch.float32)
+    mant = torch.tensor(CSD_MANTISSA_LUT, device=scale.device, dtype=torch.float32)
+    candidates = (torch.pow(2.0, exp[:, None]) * mant[None, :]).reshape(64)
+    target = scale.float().clamp(min=float(candidates.min()), max=float(candidates.max()))
+    error = (
+        torch.log(target.clamp_min(1e-12)).unsqueeze(-1)
+        - torch.log(candidates.clamp_min(1e-12))
+    ).abs()
+    return error.argmin(dim=-1).to(torch.uint8).cpu().numpy()
+
+
+def _decode_scales_6bit(codes: np.ndarray) -> torch.Tensor:
+    values = torch.from_numpy(np.asarray(codes, dtype=np.uint8).copy()).long()
+    exponent = torch.div(values, 4, rounding_mode="floor") - 12
+    mantissa = torch.tensor(CSD_MANTISSA_LUT, dtype=torch.float32)[values % 4]
+    return mantissa * torch.pow(2.0, exponent.float())
+
+
+def _quantized_module_weights(model: nn.Module):
+    names = {}
+    for module_name, module in model.named_modules():
+        if isinstance(module, GroupLiquidLinear):
+            names[f"{module_name}.weight" if module_name else "weight"] = module.group_size
+    return names
+
+
+def save_qma_v2(
+    path: str | Path,
+    model: nn.Module,
+    config: Optional[dict[str, Any]] = None,
+    tokenizer_bytes: bytes = b"",
+) -> dict[str, Any]:
+    """Write a CRC32-checked QMA6 archive with Base-5 codes and 6-bit CSD scales."""
+    if not isinstance(model, nn.Module):
+        raise TypeError("save_qma_v2 expects a torch.nn.Module.")
+    quantized_names = _quantized_module_weights(model)
+    state = model.state_dict()
+    body_parts = [bytes(tokenizer_bytes)]
+    tensor_meta = []
+    q5_params = 0
+    q5_payload_bytes = 0
+
+    for name, tensor in state.items():
+        cpu = tensor.detach().cpu()
+        if name in quantized_names and cpu.ndim == 2:
+            group = quantized_names[name]
+            q_deq, codes, scales = quantize_5sym_group64(cpu, group_size=group)
+            # Drop only per-row padding code cells; scale metadata still has one
+            # entry for every actual row/group pair.
+            per_row_codes = []
+            for row in codes:
+                per_row_codes.append(row.reshape(-1)[: cpu.shape[1]].cpu().numpy())
+            flat_codes = np.concatenate(per_row_codes).astype(np.uint8)
+            code_blob = pack_base5(flat_codes)
+            scale_codes = _encode_scales_6bit(scales.squeeze(-1))
+            scale_blob = pack_6bit_scales(scale_codes)
+            body_parts.extend((code_blob, scale_blob))
+            n_groups_per_row = int(scales.shape[1])
+            q5_params += int(cpu.numel())
+            q5_payload_bytes += len(code_blob) + len(scale_blob)
+            tensor_meta.append({
+                "name": name,
+                "shape": list(cpu.shape),
+                "kind": "q5_g64_csd6",
+                "group_size": int(group),
+                "groups_per_row": n_groups_per_row,
+                "n_scales": int(scale_codes.size),
+                "n_codes": int(flat_codes.size),
+                "weight_byte_len": len(code_blob),
+                "scale_byte_len": len(scale_blob),
+            })
+        elif cpu.is_floating_point():
+            raw = cpu.to(torch.float16).numpy().tobytes()
+            body_parts.append(raw)
+            tensor_meta.append({
+                "name": name, "shape": list(cpu.shape), "kind": "fp16",
+                "byte_len": len(raw),
+            })
+        else:
+            array = cpu.numpy()
+            raw = array.tobytes()
+            body_parts.append(raw)
+            tensor_meta.append({
+                "name": name, "shape": list(cpu.shape), "kind": "raw",
+                "dtype": str(array.dtype), "byte_len": len(raw),
+            })
+
+    raw_body = b"".join(body_parts)
+    crc = zlib.crc32(raw_body) & 0xFFFFFFFF
+    compressed_body = zlib.compress(raw_body, level=9)
+    compressed = len(compressed_body) < len(raw_body)
+    payload = compressed_body if compressed else raw_body
+    header = {
+        "format": "qmini-ldl-5sym-v2",
+        "config": config or {},
+        "compressed": compressed,
+        "tokenizer_byte_len": len(tokenizer_bytes),
+        "tensors": tensor_meta,
+    }
+    header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as stream:
+        stream.write(b"QMA6")
+        stream.write(struct.pack("<I", len(header_bytes)))
+        stream.write(header_bytes)
+        stream.write(struct.pack("<I", crc))
+        stream.write(payload)
+    q5_bpp = (8.0 * q5_payload_bytes / q5_params) if q5_params else 0.0
+    return {
+        "file_bytes": destination.stat().st_size,
+        "q5_params": q5_params,
+        "q5_payload_bytes": q5_payload_bytes,
+        "q5_bits_per_param": q5_bpp,
+        "compressed": compressed,
+    }
+
+
+def load_qma_v2(path: str | Path):
+    """Validate QMA6 CRC and reconstruct a float32-compatible state dictionary."""
+    raw = Path(path).read_bytes()
+    if len(raw) < 12 or raw[:4] != b"QMA6":
+        raise ValueError("Invalid or truncated QMA6 archive.")
+    header_len = struct.unpack("<I", raw[4:8])[0]
+    if header_len <= 0 or 8 + header_len + 4 > len(raw):
+        raise ValueError("Invalid QMA6 header length.")
+    try:
+        header = json.loads(raw[8:8 + header_len].decode("utf-8"))
+        expected_crc = struct.unpack("<I", raw[8 + header_len:12 + header_len])[0]
+        payload = raw[12 + header_len:]
+        body = zlib.decompress(payload) if header["compressed"] else payload
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, struct.error, zlib.error) as exc:
+        raise ValueError("Malformed QMA6 header or compressed payload.") from exc
+    if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
+        raise ValueError("QMA6 CRC32 checksum mismatch.")
+
+    tokenizer_len = int(header.get("tokenizer_byte_len", 0))
+    if tokenizer_len < 0 or tokenizer_len > len(body):
+        raise ValueError("Invalid tokenizer byte length in QMA6 archive.")
+    tokenizer = body[:tokenizer_len]
+    cursor = tokenizer_len
+    state = {}
+    symbol_lut = torch.tensor(SYM5, dtype=torch.float32)
+
+    for entry in header.get("tensors", []):
+        name = entry["name"]
+        shape = tuple(int(v) for v in entry["shape"])
+        if any(v < 0 for v in shape):
+            raise ValueError(f"Invalid tensor shape for {name}.")
+        kind = entry["kind"]
+        if kind == "q5_g64_csd6":
+            group = int(entry["group_size"])
+            if group < 1 or len(shape) != 2:
+                raise ValueError(f"Invalid q5 metadata for {name}.")
+            out_dim, in_dim = shape
+            groups_per_row = math.ceil(in_dim / group)
+            n_codes = int(entry["n_codes"])
+            n_scales = int(entry["n_scales"])
+            if n_codes != out_dim * in_dim or n_scales != out_dim * groups_per_row:
+                raise ValueError(f"Q5 element count mismatch for {name}.")
+            wb_len, sb_len = int(entry["weight_byte_len"]), int(entry["scale_byte_len"])
+            if wb_len < 0 or sb_len < 0 or cursor + wb_len + sb_len > len(body):
+                raise ValueError(f"Truncated Q5 tensor payload for {name}.")
+            weight_blob = body[cursor:cursor + wb_len]
+            cursor += wb_len
+            scale_blob = body[cursor:cursor + sb_len]
+            cursor += sb_len
+            code_np = unpack_base5_nodiv(weight_blob, n_codes)
+            code = torch.from_numpy(code_np.copy()).view(out_dim, in_dim).long()
+            scale_code_np = unpack_6bit_scales(scale_blob, n_scales)
+            scale = _decode_scales_6bit(scale_code_np).view(out_dim, groups_per_row, 1)
+            dequant = torch.empty((out_dim, in_dim), dtype=torch.float32)
+            for group_idx in range(groups_per_row):
+                start = group_idx * group
+                end = min(start + group, in_dim)
+                dequant[:, start:end] = (
+                    symbol_lut[code[:, start:end]]
+                    * scale[:, group_idx, :]
+                )
+            state[name] = dequant
+        elif kind in ("fp16", "raw"):
+            size = int(entry["byte_len"])
+            if size < 0 or cursor + size > len(body):
+                raise ValueError(f"Truncated tensor payload for {name}.")
+            blob = body[cursor:cursor + size]
+            cursor += size
+            if kind == "fp16":
+                expected = math.prod(shape) * 2
+                if size != expected:
+                    raise ValueError(f"FP16 byte count mismatch for {name}.")
+                array = np.frombuffer(blob, dtype=np.float16).reshape(shape).copy()
+                state[name] = torch.from_numpy(array).float()
+            else:
+                dtype = np.dtype(entry["dtype"])
+                expected = math.prod(shape) * dtype.itemsize
+                if size != expected:
+                    raise ValueError(f"Raw byte count mismatch for {name}.")
+                array = np.frombuffer(blob, dtype=dtype).reshape(shape).copy()
+                state[name] = torch.from_numpy(array)
+        else:
+            raise ValueError(f"Unknown QMA6 tensor kind {kind!r} for {name}.")
+    if cursor != len(body):
+        raise ValueError("Unexpected trailing bytes in QMA6 tensor payload.")
+    return header, state, tokenizer
+
+
+def load_qma_into_model(model: nn.Module, path: str | Path, strict: bool = True):
+    """Load QMA6 tensors into a model, casting each tensor to its destination dtype."""
+    header, state, tokenizer = load_qma_v2(path)
+    expected = model.state_dict()
+    if strict and set(expected) != set(state):
+        missing = sorted(set(expected) - set(state))
+        extra = sorted(set(state) - set(expected))
+        raise ValueError(f"QMA6 state keys differ; missing={missing}, extra={extra}.")
+    compatible = {
+        name: value.to(dtype=expected[name].dtype, device=expected[name].device)
+        for name, value in state.items() if name in expected
+    }
+    model.load_state_dict(compatible, strict=strict)
+    return header, tokenizer
 
 
 class GroupLiquidLinear(nn.Linear):
