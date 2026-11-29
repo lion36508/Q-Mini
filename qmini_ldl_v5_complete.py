@@ -441,11 +441,6 @@ def load_qma_v2(path: str | Path):
     if (zlib.crc32(body) & 0xFFFFFFFF) != expected_crc:
         raise ValueError("QMA6 CRC32 checksum mismatch.")
 
-    if header.get("format") != "qmini-ldl-5sym-v2":
-        raise ValueError("Unsupported QMA6 archive format.")
-    if (zlib.crc32(header_bytes + body) & 0xFFFFFFFF) != expected_crc:
-        raise ValueError("QMA6 CRC32 checksum mismatch.")
-
     if not isinstance(header.get("config", {}), dict):
         raise ValueError("QMA6 config metadata must be a dictionary.")
     tokenizer_len = int(header.get("tokenizer_byte_len", 0))
