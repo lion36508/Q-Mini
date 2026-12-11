@@ -272,3 +272,35 @@ def test_generate_cli_serialized_prompt_requires_warning_and_passes_penalties(
     assert called["kwargs"]["serialized_prompt"] is True
     assert called["kwargs"]["frequency_penalty"] == 0.4
     assert called["kwargs"]["presence_penalty"] == 0.7
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_training_cli_exposes_explicit_numerical_policy_migration(
+    monkeypatch, enabled
+):
+    import sys
+    import qmini.train as train_module
+    import qmini.cli as cli
+
+    captured = {}
+
+    def fake_train_model(*args, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(train_module, "train_model", fake_train_model)
+    argv = [
+        "qmini", "train",
+        "--config", "configs/qmini_smoke.json",
+        "--train-bin", "train.bin",
+        "--valid-bin", "valid.bin",
+        "--tokenizer", "tokenizer.json",
+        "--output-dir", "run",
+        "--steps", "1",
+    ]
+    if enabled:
+        argv.append("--allow-numerical-policy-migration")
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert cli.main() == 0
+    assert captured["allow_numerical_policy_migration"] is enabled
